@@ -219,6 +219,134 @@ def _search_itunes(
     return results
 
 
+def _search_listen_notes(
+    keywords: list,
+    api_key: str,
+    max_results_per_keyword: int = 10,
+) -> list:
+    """Search Listen Notes API for podcasts.
+
+    Listen Notes provides:
+    - Listen Score (0-100 popularity metric)
+    - AI-powered guest interview detection
+    - Curated, human-moderated database
+    - Superior search relevance with spelling correction
+
+    Free tier: 300 requests/month. We use the /search endpoint
+    with type=podcast to find shows, then extract Listen Score
+    for more accurate reach scoring.
+    """
+    results = []
+    if not api_key:
+        _log("[PODCAST] Listen Notes API key not configured, skipping")
+        return results
+
+    base_url = 'https://listen-api.listennotes.com/api/v2'
+    headers = {
+        'X-ListenAPI-Key': api_key,
+    }
+
+    for kw in keywords:
+        try:
+            resp = requests.get(
+                f'{base_url}/search',
+                params={
+                    'q': kw,
+                    'type': 'podcast',
+                    'only_in': 'title,description',
+                    'language': 'English',
+                    'sort_by_date': 0,  # Sort by relevance
+                    'offset': 0,
+                    'len_min': 10,  # At least 10 min episodes
+                    'interview_filter': 'has_interviews',  # AI filter for guest shows
+                },
+                headers=headers,
+                timeout=15,
+            )
+
+            if resp.status_code == 429:
+                _log("[PODCAST] Listen Notes rate limit hit, stopping Listen Notes search")
+                break
+            if resp.status_code == 401:
+                _log("[PODCAST] Listen Notes API key invalid")
+                break
+            if resp.status_code != 200:
+                _log(f"[PODCAST] Listen Notes search failed for '{kw}': {resp.status_code}")
+                continue
+
+            data = resp.json()
+            podcasts = data.get('results', [])
+
+            for pod in podcasts[:max_results_per_keyword]:
+                # Extract Listen Score — the key quality metric
+                listen_score = pod.get('listen_score')
+                listen_score_global_rank = pod.get('listen_score_global_rank', '')
+
+                results.append({
+                    'source': 'listennotes',
+                    'podcast_name': pod.get('title_original', ''),
+                    'description': pod.get('description_original', ''),
+                    'feed_url': pod.get('rss', ''),
+                    'website_url': pod.get('website', '') or pod.get('listennotes_url', ''),
+                    'categories': _parse_ln_genres(pod.get('genre_ids', [])),
+                    'episode_count': pod.get('total_episodes', 0),
+                    'language': 'en',
+                    'last_update': _epoch_ms_to_iso(pod.get('latest_episode_id_pub_date', 0)) or pod.get('latest_pub_date_ms', ''),
+                    'artwork_url': pod.get('image', '') or pod.get('thumbnail', ''),
+                    'itunes_id': pod.get('itunes_id', 0),
+                    'host_name': pod.get('publisher_original', ''),
+                    # Listen Notes exclusive data
+                    'listen_score': int(listen_score) if listen_score else 0,
+                    'listen_score_rank': listen_score_global_rank,
+                    'listennotes_id': pod.get('id', ''),
+                    'explicit_content': pod.get('explicit_content', False),
+                    'earliest_pub_date': _epoch_ms_to_iso(pod.get('earliest_pub_date_ms', 0)),
+                })
+
+            _log(f"[PODCAST] Listen Notes: '{kw}' → {len(podcasts)} results")
+            time.sleep(1)  # Conservative rate limiting for free tier
+
+        except Exception as e:
+            _log(f"[PODCAST] Listen Notes error for '{kw}': {e}")
+            continue
+
+    return results
+
+
+def _parse_ln_genres(genre_ids: list) -> list:
+    """Map Listen Notes genre IDs to human-readable names."""
+    # Listen Notes genre mapping (most common)
+    genre_map = {
+        67: 'Religion & Spirituality', 68: 'TV & Film', 69: 'Health & Fitness',
+        77: 'Sports', 78: 'Society & Culture', 79: 'Arts',
+        82: 'Leisure', 83: 'Kids & Family', 84: 'Science',
+        85: 'Education', 86: 'Music', 88: 'History',
+        89: 'Technology', 90: 'True Crime', 93: 'Business',
+        94: 'Comedy', 95: 'News', 99: 'Fiction',
+        100: 'Government', 102: 'Self-Help', 103: 'Entrepreneurship',
+        104: 'Marketing', 105: 'Management', 107: 'Investing',
+        111: 'Careers', 122: 'Mental Health', 125: 'Medicine',
+        127: 'Personal Journals', 131: 'Tech News', 132: 'Startup',
+        133: 'Nutrition', 134: 'Cryptocurrency', 135: 'AI & Data Science',
+        144: 'Personal Finance', 148: 'Philosophy', 149: 'Psychology',
+        151: 'Life Sciences', 157: 'Leadership',
+    }
+    return [genre_map.get(gid, f'Genre-{gid}') for gid in genre_ids if gid in genre_map]
+
+
+def _epoch_ms_to_iso(epoch_ms) -> str:
+    """Convert millisecond epoch to ISO date string."""
+    if not epoch_ms:
+        return ''
+    try:
+        from datetime import datetime
+        # Handle both ms and seconds
+        ts = epoch_ms / 1000 if epoch_ms > 1e10 else epoch_ms
+        return datetime.utcfromtimestamp(ts).strftime('%Y-%m-%d')
+    except Exception:
+        return ''
+
+
 def _search_apify(
     keywords: list,
     apify_token: str,
@@ -298,16 +426,35 @@ def _search_apify(
 
 
 def _deduplicate_podcasts(podcasts: list) -> list:
-    """Deduplicate podcasts by normalized name."""
-    seen = set()
+    """Deduplicate podcasts by normalized name.
+
+    When duplicates are found, merges Listen Score and other enrichment
+    data from Listen Notes results into the primary entry.
+    """
+    seen = {}  # name_key → index in unique list
     unique = []
     for p in podcasts:
         name = (p.get('podcast_name') or '').lower().strip()
         # Normalize: remove punctuation and extra spaces
         name_key = ''.join(c for c in name if c.isalnum() or c == ' ').strip()
-        if not name_key or name_key in seen:
+        if not name_key:
             continue
-        seen.add(name_key)
+
+        if name_key in seen:
+            # Merge Listen Score data from Listen Notes into existing entry
+            existing = unique[seen[name_key]]
+            if p.get('listen_score') and not existing.get('listen_score'):
+                existing['listen_score'] = p['listen_score']
+                existing['listen_score_rank'] = p.get('listen_score_rank', '')
+                existing['listennotes_id'] = p.get('listennotes_id', '')
+            # Also merge any missing fields
+            if p.get('feed_url') and not existing.get('feed_url'):
+                existing['feed_url'] = p['feed_url']
+            if p.get('description') and len(p.get('description', '')) > len(existing.get('description', '')):
+                existing['description'] = p['description']
+            continue
+
+        seen[name_key] = len(unique)
         unique.append(p)
     return unique
 
@@ -438,11 +585,14 @@ def run_podcast_scout(
     for i, kw in enumerate(keywords):
         _log(f"  K{i+1}: {kw}")
 
-    # Step 2: Search free sources in parallel
-    _log("[PODCAST] Phase A: Searching free sources (PodcastIndex + iTunes)...")
+    # Step 2: Search all sources in parallel
+    sources_label = "PodcastIndex + iTunes"
+    if settings.LISTEN_NOTES_API_KEY:
+        sources_label += " + Listen Notes"
+    _log(f"[PODCAST] Phase A: Searching sources ({sources_label})...")
     all_results = []
 
-    with ThreadPoolExecutor(max_workers=2) as executor:
+    with ThreadPoolExecutor(max_workers=3) as executor:
         futures = {
             executor.submit(
                 _search_podcast_index,
@@ -455,6 +605,14 @@ def run_podcast_scout(
                 keywords,
             ): 'itunes',
         }
+        # Add Listen Notes if API key is configured
+        if settings.LISTEN_NOTES_API_KEY:
+            futures[executor.submit(
+                _search_listen_notes,
+                keywords,
+                settings.LISTEN_NOTES_API_KEY,
+            )] = 'listennotes'
+
         for future in as_completed(futures):
             source = futures[future]
             try:
@@ -567,6 +725,15 @@ def run_podcast_scout(
             'Data Source': podcast.get('source', ''),
         }
 
+        # Add Listen Score as Audience Estimate if available
+        listen_score = podcast.get('listen_score', 0)
+        if listen_score:
+            rank_str = podcast.get('listen_score_rank', '')
+            audience_str = f"Listen Score: {listen_score}/100"
+            if rank_str:
+                audience_str += f" (top {rank_str})"
+            podcast_payload['Audience Estimate'] = audience_str
+
         # Add enrichment data
         if enrichment.get('host_email'):
             podcast_payload['Contact Email'] = enrichment['host_email']
@@ -612,6 +779,8 @@ def run_podcast_scout(
             'topic': best_topic,
             'host_email': enrichment.get('host_email', ''),
             'email_verified': enrichment.get('email_verified', False),
+            'listen_score': podcast.get('listen_score', 0),
+            'source': podcast.get('source', ''),
         })
         processed += 1
 

@@ -70,12 +70,14 @@ Episode Count: {podcast.get('episode_count', 'Unknown')}
 Last Episode: {podcast.get('last_update') or podcast.get('last_episode_date', 'Unknown')}
 Website: {podcast.get('website_url', '')}
 Language: {podcast.get('language', 'en')}
+Listen Score: {podcast.get('listen_score', 'N/A')}/100 (popularity metric, 100=top global podcast)
+Listen Score Rank: {podcast.get('listen_score_rank', 'N/A')} (e.g. "0.5%" means top 0.5% globally)
 
 EVALUATE this podcast on 6 criteria, each scored 0-10:
 
 1. TOPIC_ALIGNMENT (weight 30%): How well does this podcast's theme/niche match one of the speaker's topics? 10 = exact topic match, 5 = tangentially related, 0 = no connection.
 2. AUDIENCE_OVERLAP (weight 20%): Does the podcast's audience match the speaker's target demographic/industry? 10 = exact audience match, 5 = partial overlap, 0 = completely different audience.
-3. PODCAST_REACH (weight 15%): Signals of audience size. Consider episode count, production quality signals. 10 = established show (200+ episodes), 7 = growing show (50-200), 3 = new show (<50), 0 = inactive/dead.
+3. PODCAST_REACH (weight 15%): Signals of audience size. If a Listen Score is provided, use it directly (score 70+ = 9-10, 50-69 = 7-8, 30-49 = 5-6, under 30 = 2-4). Otherwise estimate from episode count: 10 = established show (200+ episodes), 7 = growing show (50-200), 3 = new show (<50), 0 = inactive/dead.
 4. GUEST_FORMAT (weight 10%): Does this podcast invite guests? Is it interview-style? 10 = clearly interviews guests regularly, 5 = sometimes has guests, 0 = solo/narrative format unlikely to have guests.
 5. RECENCY (weight 10%): Is the podcast actively publishing? 10 = last episode within 30 days, 7 = within 90 days, 3 = within 1 year, 0 = 1+ year inactive.
 6. CREDIBILITY (weight 15%): Professional production, reputable host, associated with known organization? 10 = top-tier/well-known, 5 = professional but niche, 0 = amateur/low quality.
@@ -172,9 +174,18 @@ def _fallback_podcast_score(podcast: dict, profile: dict) -> dict:
             topic_score = min(10, round(ratio * 10))
             best_topic = topic_name
 
-    # Episode count as reach proxy
+    # Use Listen Score if available, otherwise episode count as reach proxy
+    listen_score = podcast.get('listen_score', 0) or 0
     ep_count = podcast.get('episode_count', 0) or 0
-    if ep_count >= 200:
+    if listen_score >= 70:
+        reach_score = 9
+    elif listen_score >= 50:
+        reach_score = 7
+    elif listen_score >= 30:
+        reach_score = 5
+    elif listen_score > 0:
+        reach_score = 3
+    elif ep_count >= 200:
         reach_score = 8
     elif ep_count >= 50:
         reach_score = 6
@@ -195,7 +206,15 @@ def _fallback_podcast_score(podcast: dict, profile: dict) -> dict:
     match_score = max(0, min(100, match_score))
 
     reach_estimate = 'Unknown'
-    if ep_count >= 200:
+    if listen_score >= 70:
+        reach_estimate = 'Major (50K+ listeners)'
+    elif listen_score >= 50:
+        reach_estimate = 'Large (10K-50K listeners)'
+    elif listen_score >= 30:
+        reach_estimate = 'Medium (1K-10K listeners)'
+    elif listen_score > 0:
+        reach_estimate = 'Small (<1K listeners)'
+    elif ep_count >= 200:
         reach_estimate = 'Large (10K-50K listeners)'
     elif ep_count >= 50:
         reach_estimate = 'Medium (1K-10K listeners)'

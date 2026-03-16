@@ -38,6 +38,7 @@ class Settings:
     APIFY_API_TOKEN = os.getenv('APIFY_API_TOKEN', '')
     PODCAST_INDEX_API_KEY = os.getenv('PODCAST_INDEX_API_KEY', '')
     PODCAST_INDEX_API_SECRET = os.getenv('PODCAST_INDEX_API_SECRET', '')
+    LISTEN_NOTES_API_KEY = os.getenv('LISTEN_NOTES_API_KEY', '')
     ENABLE_PODCAST_SCOUT = os.getenv('ENABLE_PODCAST_SCOUT', 'false').lower() == 'true'
 
     def __init__(self):
