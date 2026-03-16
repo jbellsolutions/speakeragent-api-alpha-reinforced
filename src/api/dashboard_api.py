@@ -123,6 +123,31 @@ def _run_scout_for_speaker(speaker_id: str, profile_path: str):
         return {'error': str(e)}
 
 
+def _run_podcast_scout_for_speaker(speaker_id: str, profile_path: str):
+    """Run podcast scout pipeline for a single speaker."""
+    import sys
+    try:
+        from src.agent.podcast_scout import run_podcast_scout
+        profile_path = _ensure_profile_exists(speaker_id, profile_path)
+        print(f"[PODCAST] Starting podcast scout for {speaker_id}", file=sys.stderr, flush=True)
+        summary = run_podcast_scout(
+            profile_path=profile_path,
+            speaker_id=speaker_id,
+        )
+        print(
+            f"[PODCAST] Complete for {speaker_id}: "
+            f"searched={summary.get('total_found', 0)} "
+            f"scored={summary.get('scored', 0)} "
+            f"pushed={summary.get('pushed', 0)}",
+            file=sys.stderr, flush=True,
+        )
+        return summary
+    except Exception as e:
+        print(f"[PODCAST] Failed for {speaker_id}: {e}", file=sys.stderr, flush=True)
+        logger.error(f"[PODCAST] Failed for {speaker_id}: {e}", exc_info=True)
+        return {'error': str(e)}
+
+
 def _run_daily_scout():
     """Run the scout pipeline for ALL active speakers."""
     try:
@@ -132,6 +157,7 @@ def _run_daily_scout():
             base_id=settings.AIRTABLE_BASE_ID,
             leads_table=settings.LEADS_TABLE,
             speakers_table=settings.SPEAKERS_TABLE,
+            podcasts_table=settings.PODCASTS_TABLE,
         )
         active_speakers = at.list_active_speakers()
         if not active_speakers:
@@ -151,6 +177,10 @@ def _run_daily_scout():
             # Use stored profile or fall back to default seed path
             profile_path = f"config/speaker_profiles/{sid}.json"
             _run_scout_for_speaker(sid, profile_path)
+
+            # Also run podcast scout if enabled
+            if settings.ENABLE_PODCAST_SCOUT:
+                _run_podcast_scout_for_speaker(sid, profile_path)
 
     except Exception as e:
         logger.error(f"[CRON] Daily scout failed: {e}", exc_info=True)
@@ -218,6 +248,7 @@ def get_airtable() -> AirtableAPI:
             base_id=_settings.AIRTABLE_BASE_ID,
             leads_table=_settings.LEADS_TABLE,
             speakers_table=_settings.SPEAKERS_TABLE,
+            podcasts_table=_settings.PODCASTS_TABLE,
         )
     return _airtable
 
@@ -354,6 +385,77 @@ def trigger_scout(speaker_id: Optional[str] = Query(None)):
         return {"status": "started", "message": "Scout running for all active speakers"}
 
 
+# ── Podcast Scout ──────────────────────────────────────────
+
+@app.post("/api/podcast-scout/run")
+def trigger_podcast_scout(speaker_id: str = Query(...)):
+    """Manually trigger a podcast scout run for a speaker."""
+    profile_path = f"config/speaker_profiles/{speaker_id}.json"
+    thread = threading.Thread(
+        target=_run_podcast_scout_for_speaker,
+        args=(speaker_id, profile_path),
+        daemon=True,
+    )
+    thread.start()
+    return {"status": "started", "speaker_id": speaker_id}
+
+
+@app.get("/api/podcasts")
+def list_podcasts(
+    speaker_id: str = Query(..., description="Speaker ID to filter by"),
+    status: Optional[str] = Query(None),
+    triage: Optional[str] = Query(None),
+):
+    """Get all podcast leads for a speaker, with optional filters."""
+    at = get_airtable()
+    records = at.get_podcasts(
+        speaker_id=speaker_id,
+        status=status or '',
+        triage=triage or '',
+    )
+    return {
+        "count": len(records),
+        "podcasts": [
+            {"id": r["id"], **r.get("fields", {})}
+            for r in records
+        ]
+    }
+
+
+@app.get("/api/podcasts/stats")
+def podcast_stats(speaker_id: str = Query(...)):
+    """Aggregated podcast lead statistics for a speaker."""
+    at = get_airtable()
+    stats = at.get_podcast_stats(speaker_id)
+    return stats
+
+
+@app.get("/api/podcasts/{podcast_id}")
+def get_podcast(podcast_id: str):
+    """Get a single podcast lead by Airtable record ID."""
+    at = get_airtable()
+    record = at.get_podcast_by_id(podcast_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="Podcast not found")
+    return {"id": record["id"], **record.get("fields", {})}
+
+
+@app.put("/api/podcasts/{podcast_id}/status")
+def update_podcast_status(podcast_id: str, body: StatusUpdate):
+    """Update podcast lead status."""
+    valid = {'New', 'Contacted', 'Replied', 'Booked', 'Passed'}
+    if body.status not in valid:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid status. Must be one of: {', '.join(valid)}"
+        )
+    at = get_airtable()
+    result = at.update_podcast(podcast_id, {'Lead Status': body.status})
+    if not result:
+        raise HTTPException(status_code=500, detail="Failed to update podcast")
+    return {"id": result["id"], **result.get("fields", {})}
+
+
 # ── Email ──────────────────────────────────────────────────
 
 def _send_welcome_email(email: str, full_name: str, speaker_id: str):
@@ -450,6 +552,14 @@ def _create_profile_and_run_scout(speaker_id: str, body):
 
         logger.info(f"[SCOUT] Profile created for {speaker_id}, triggering scout run")
         _run_scout_for_speaker(speaker_id, str(profile_path))
+
+        # Also run podcast scout
+        try:
+            settings = Settings()
+            if settings.ENABLE_PODCAST_SCOUT:
+                _run_podcast_scout_for_speaker(speaker_id, str(profile_path))
+        except Exception as pe:
+            logger.error(f"[PODCAST] Failed during registration for {speaker_id}: {pe}")
 
     except Exception as e:
         logger.error(f"[SCOUT] Failed to create profile / run scout for {speaker_id}: {e}", exc_info=True)
@@ -647,10 +757,25 @@ def dashboard(speaker_id: str):
     if speaker:
         speaker_data = {"id": speaker["id"], **speaker.get("fields", {})}
 
+    # Podcast stats + top podcasts
+    podcast_stats = at.get_podcast_stats(speaker_id)
+    all_podcasts = at.get_podcasts(speaker_id=speaker_id)
+    sorted_podcasts = sorted(
+        all_podcasts,
+        key=lambda r: r.get('fields', {}).get('Match Score', 0),
+        reverse=True,
+    )
+    top_podcasts = [
+        {"id": r["id"], **r.get("fields", {})}
+        for r in sorted_podcasts[:5]
+    ]
+
     return {
         "speaker": speaker_data,
         "stats": stats,
         "top_leads": top_leads,
+        "podcast_stats": podcast_stats,
+        "top_podcasts": top_podcasts,
     }
 
 
@@ -706,9 +831,21 @@ def admin_overview(request: Request):
         if triage in triage_counts:
             triage_counts[triage] += 1
 
+    # Podcast stats
+    all_podcasts = []
+    try:
+        all_podcasts = at.get_podcasts()
+    except Exception:
+        pass
+    podcast_score = 0
+    for r in all_podcasts:
+        f = r if isinstance(r, dict) and 'id' in r else r.get('fields', {})
+        podcast_score += f.get('Match Score', 0)
+
     return {
         "total_speakers": len(speakers),
         "total_leads": len(all_leads),
+        "total_podcasts": len(all_podcasts),
         "avg_score": round(total_score / max(len(all_leads), 1), 1),
         "leads_today": leads_today,
         "triage_breakdown": triage_counts,
@@ -732,6 +869,14 @@ def admin_speakers(request: Request):
         # Get lead stats for this speaker
         stats = at.get_lead_stats(sid)
 
+        # Get podcast stats for this speaker
+        podcast_count = 0
+        try:
+            p_stats = at.get_podcast_stats(sid)
+            podcast_count = p_stats.get('total', 0)
+        except Exception:
+            pass
+
         result.append({
             "id": s["id"],
             "speaker_id": sid,
@@ -740,6 +885,7 @@ def admin_speakers(request: Request):
             "created_at": f.get('created_at', ''),
             "status": f.get('status', ''),
             "lead_count": stats.get('total', 0),
+            "podcast_count": podcast_count,
             "avg_score": stats.get('avg_score', 0),
         })
 
@@ -760,4 +906,23 @@ def admin_speaker_leads(speaker_id: str, request: Request):
     # Sort by score desc
     leads.sort(key=lambda l: l.get("Match Score", 0), reverse=True)
 
-    return {"speaker_id": speaker_id, "count": len(leads), "leads": leads}
+    # Also get podcasts
+    podcast_records = []
+    try:
+        podcast_records = at.get_podcasts(speaker_id=speaker_id)
+    except Exception:
+        pass
+    podcasts = [
+        {"id": r["id"], **r.get("fields", {})}
+        for r in podcast_records
+        if isinstance(r, dict) and "id" in r
+    ]
+    podcasts.sort(key=lambda p: p.get("Match Score", 0), reverse=True)
+
+    return {
+        "speaker_id": speaker_id,
+        "count": len(leads),
+        "leads": leads,
+        "podcast_count": len(podcasts),
+        "podcasts": podcasts,
+    }
