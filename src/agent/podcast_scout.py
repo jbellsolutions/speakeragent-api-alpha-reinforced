@@ -347,6 +347,41 @@ def _epoch_ms_to_iso(epoch_ms) -> str:
         return ''
 
 
+def _to_date_only(raw: str) -> str:
+    """Convert any date/datetime string to YYYY-MM-DD for Airtable Date fields.
+
+    Handles: '2025-12-17T23:46:00Z', '2025-12-17', 'Tue, 17 Dec 2025 23:46:00 GMT'
+    """
+    if not raw:
+        return ''
+    # Already YYYY-MM-DD?
+    if len(raw) == 10 and raw[4] == '-' and raw[7] == '-':
+        return raw
+    # ISO datetime with T separator
+    if 'T' in raw:
+        return raw.split('T')[0]
+    # Has dashes and is longer (e.g. YYYY-MM-DD HH:MM:SS)
+    if '-' in raw and len(raw) > 10:
+        return raw[:10]
+    # Try parsing as datetime
+    try:
+        from datetime import datetime
+        for fmt in ('%Y-%m-%d', '%Y-%m-%dT%H:%M:%S', '%Y-%m-%dT%H:%M:%SZ',
+                    '%Y-%m-%dT%H:%M:%S%z', '%a, %d %b %Y %H:%M:%S %z',
+                    '%a, %d %b %Y %H:%M:%S %Z'):
+            try:
+                dt = datetime.strptime(raw, fmt)
+                return dt.strftime('%Y-%m-%d')
+            except ValueError:
+                continue
+    except Exception:
+        pass
+    # Last resort: return first 10 chars if they look like a date
+    if len(raw) >= 10:
+        return raw[:10]
+    return raw
+
+
 def _search_apify(
     keywords: list,
     apify_token: str,
@@ -754,7 +789,9 @@ def run_podcast_scout(
         if enrichment.get('podcast_stats', {}).get('publish_frequency'):
             podcast_payload['Publish Frequency'] = enrichment['podcast_stats']['publish_frequency']
         if enrichment.get('podcast_stats', {}).get('last_episode_date'):
-            podcast_payload['Last Episode Date'] = enrichment['podcast_stats']['last_episode_date']
+            # Airtable Date field requires YYYY-MM-DD format only (no time component)
+            raw_date = enrichment['podcast_stats']['last_episode_date']
+            podcast_payload['Last Episode Date'] = _to_date_only(raw_date)
         if enrichment.get('categories'):
             cats = enrichment['categories']
             if isinstance(cats, list):
