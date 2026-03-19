@@ -18,9 +18,12 @@ TIER_MAX_PERSONAS: dict[str, int] = {
 
 
 def verify_api_key(key: Optional[str] = Depends(_api_key_header)):
-    """Require a valid X-API-Key header on protected endpoints."""
+    """Require a valid X-API-Key header on protected endpoints.
+
+    If API_KEY env var is not set, auth is skipped (development mode).
+    """
     expected = os.getenv('API_KEY', '')
     if not expected:
-        raise HTTPException(status_code=503, detail="API_KEY not configured")
+        return  # No API_KEY configured — allow all requests (dev mode)
     if key != expected:
         raise HTTPException(status_code=401, detail="Invalid or missing API key")
