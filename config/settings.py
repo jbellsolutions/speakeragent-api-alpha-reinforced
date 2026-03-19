@@ -40,6 +40,15 @@ class Settings:
         'config/speaker_profiles/leigh_vinocur.json'
     )
 
+    # Podcast Scout
+    PODCASTS_TABLE = os.getenv('AIRTABLE_PODCASTS_TABLE', 'Podcasts')
+    MAX_PODCASTS_PER_RUN = int(os.getenv('MAX_PODCASTS_PER_RUN', 20))
+    APIFY_API_TOKEN = os.getenv('APIFY_API_TOKEN', '')
+    PODCAST_INDEX_API_KEY = os.getenv('PODCAST_INDEX_API_KEY', '')
+    PODCAST_INDEX_API_SECRET = os.getenv('PODCAST_INDEX_API_SECRET', '')
+    LISTEN_NOTES_API_KEY = os.getenv('LISTEN_NOTES_API_KEY', '')
+    ENABLE_PODCAST_SCOUT = os.getenv('ENABLE_PODCAST_SCOUT', 'false').lower() == 'true'
+
     def __init__(self):
         missing = []
         if not self.CLAUDE_API_KEY:

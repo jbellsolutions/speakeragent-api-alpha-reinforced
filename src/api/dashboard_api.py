@@ -218,6 +218,28 @@ def _run_scout_for_speaker(speaker_id: str, profile_path: str, persona_record_id
         return {'error': str(e)}
 
 
+def _run_podcast_scout_for_speaker(speaker_id: str, profile_path: str):
+    """Run podcast scout pipeline for a single speaker."""
+    try:
+        from src.agent.podcast_scout import run_podcast_scout
+        profile_path = _ensure_profile_exists(speaker_id, profile_path)
+        logger.info(f"[PODCAST] Starting podcast scout for {speaker_id}")
+        summary = run_podcast_scout(
+            profile_path=profile_path,
+            speaker_id=speaker_id,
+        )
+        logger.info(
+            f"[PODCAST] Complete for {speaker_id}: "
+            f"searched={summary.get('total_found', 0)} "
+            f"scored={summary.get('scored', 0)} "
+            f"pushed={summary.get('pushed', 0)}"
+        )
+        return summary
+    except Exception as e:
+        logger.error(f"[PODCAST] Failed for {speaker_id}: {e}", exc_info=True)
+        return {'error': str(e)}
+
+
 def _run_daily_scout():
     """Run the scout pipeline for ALL active speakers."""
     try:
@@ -228,6 +250,7 @@ def _run_daily_scout():
             leads_table=settings.LEADS_TABLE,
             speakers_table=settings.SPEAKERS_TABLE,
             persona_table=settings.PERSONA_TABLE,
+            podcasts_table=settings.PODCASTS_TABLE,
         )
         active_speakers = at.list_active_personas()
         if not active_speakers:
@@ -247,6 +270,9 @@ def _run_daily_scout():
                 continue
             profile_path = f"config/speaker_profiles/{sid}_{persona_record_id}.json"
             _run_scout_for_speaker(sid, profile_path, persona_record_id)
+
+            if settings.ENABLE_PODCAST_SCOUT:
+                _run_podcast_scout_for_speaker(sid, profile_path)
 
     except Exception as e:
         logger.error(f"[CRON] Daily scout failed: {e}", exc_info=True)
@@ -328,6 +354,7 @@ def get_airtable() -> AirtableAPI:
             leads_table=_settings.LEADS_TABLE,
             speakers_table=_settings.SPEAKERS_TABLE,
             persona_table=_settings.PERSONA_TABLE,
+            podcasts_table=_settings.PODCASTS_TABLE,
         )
     return _airtable
 
@@ -674,6 +701,77 @@ def get_personas_by_email(email: str, _: None = Depends(verify_api_key)):
             "topics": pf.get("topics"),
         })
     return {"email": email, "personas": personas, "count": len(personas)}
+
+
+# ── Podcast Scout ──────────────────────────────────────────
+
+@app.post("/api/podcast-scout/run")
+def trigger_podcast_scout(speaker_id: str = Query(...), _: None = Depends(verify_api_key)):
+    """Manually trigger a podcast scout run for a speaker."""
+    profile_path = f"config/speaker_profiles/{speaker_id}.json"
+    thread = threading.Thread(
+        target=_run_podcast_scout_for_speaker,
+        args=(speaker_id, profile_path),
+        daemon=True,
+    )
+    thread.start()
+    return {"status": "started", "speaker_id": speaker_id}
+
+
+@app.get("/api/podcasts")
+def list_podcasts(
+    speaker_id: str = Query(..., description="Speaker ID to filter by"),
+    status: Optional[str] = Query(None),
+    triage: Optional[str] = Query(None),
+    _: None = Depends(verify_api_key),
+):
+    """Get all podcast leads for a speaker, with optional filters."""
+    at = get_airtable()
+    records = at.get_podcasts(
+        speaker_id=speaker_id,
+        status=status or '',
+        triage=triage or '',
+    )
+    return {
+        "count": len(records),
+        "podcasts": [
+            {"id": r["id"], **r.get("fields", {})}
+            for r in records
+        ]
+    }
+
+
+@app.get("/api/podcasts/stats")
+def podcast_stats(speaker_id: str = Query(...), _: None = Depends(verify_api_key)):
+    """Aggregated podcast lead statistics for a speaker."""
+    at = get_airtable()
+    return at.get_podcast_stats(speaker_id)
+
+
+@app.get("/api/podcasts/{podcast_id}")
+def get_podcast(podcast_id: str, _: None = Depends(verify_api_key)):
+    """Get a single podcast lead by Airtable record ID."""
+    at = get_airtable()
+    record = at.get_podcast_by_id(podcast_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="Podcast not found")
+    return {"id": record["id"], **record.get("fields", {})}
+
+
+@app.put("/api/podcasts/{podcast_id}/status")
+def update_podcast_status(podcast_id: str, body: StatusUpdate, _: None = Depends(verify_api_key)):
+    """Update podcast lead status."""
+    valid = {'New', 'Contacted', 'Replied', 'Booked', 'Passed'}
+    if body.status not in valid:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid status. Must be one of: {', '.join(valid)}"
+        )
+    at = get_airtable()
+    result = at.update_podcast(podcast_id, {'Lead Status': body.status})
+    if not result:
+        raise HTTPException(status_code=500, detail="Failed to update podcast")
+    return {"id": result["id"], **result.get("fields", {})}
 
 
 # ── Email ──────────────────────────────────────────────────
@@ -1655,11 +1753,23 @@ def dashboard(
     if speaker:
         speaker_data = {"id": speaker["id"], **speaker.get("fields", {})}
 
+    # Podcast stats + top podcasts
+    podcast_stats_data = at.get_podcast_stats(speaker_id)
+    all_podcasts = at.get_podcasts(speaker_id=speaker_id)
+    sorted_podcasts = sorted(
+        all_podcasts,
+        key=lambda r: r.get('fields', {}).get('Match Score', 0),
+        reverse=True,
+    )
+    top_podcasts = [{"id": r["id"], **r.get("fields", {})} for r in sorted_podcasts[:5]]
+
     return {
         "speaker": speaker_data,
         "persona_id": resolved_persona_id,
         "stats": stats,
         "top_leads": top_leads,
+        "podcast_stats": podcast_stats_data,
+        "top_podcasts": top_podcasts,
     }
 
 
@@ -1739,4 +1849,18 @@ def admin_speaker_leads(speaker_id: str, request: Request):
     # Sort by score desc
     leads.sort(key=lambda l: l.get("Match Score", 0), reverse=True)
 
-    return {"speaker_id": speaker_id, "count": len(leads), "leads": leads}
+    # Also include podcasts
+    podcast_records = at.get_podcasts(speaker_id=speaker_id)
+    podcasts = [
+        {"id": r["id"], **r.get("fields", {})}
+        for r in podcast_records
+    ]
+    podcasts.sort(key=lambda p: p.get("Match Score", 0), reverse=True)
+
+    return {
+        "speaker_id": speaker_id,
+        "count": len(leads),
+        "leads": leads,
+        "podcast_count": len(podcasts),
+        "podcasts": podcasts,
+    }

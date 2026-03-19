@@ -21,8 +21,8 @@ def clean_payload(fields: dict) -> dict:
     """
     cleaned = {}
     # These Airtable fields are dateTime type — need ISO 8601 with time
-    datetime_fields = {'Date Found', 'Event Date', 'created_at', 'date_added', 'last_contacted'}
-    number_fields = {'Match Score', 'years_experience', 'min_honorarium', 'scouts_used'}
+    datetime_fields = {'Date Found', 'Event Date', 'created_at', 'date_added', 'last_contacted', 'Last Episode Date'}
+    number_fields = {'Match Score', 'years_experience', 'min_honorarium', 'scouts_used', 'Episode Count'}
 
     for key, value in fields.items():
         if value is None or value == '' or value == 'TBD' or value == 'N/A':
@@ -54,13 +54,15 @@ class AirtableAPI:
                  leads_table: str = 'Conferences',
                  speakers_table: str = 'Speakers',
                  persona_table: str = 'Speaker_Persona',
-                 contacts_table: str = 'Contacts'):
+                 contacts_table: str = 'Contacts',
+                 podcasts_table: str = 'Podcasts'):
         self.api_key = api_key
         self.base_id = base_id
         self.leads_table = leads_table
         self.speakers_table = speakers_table
         self.persona_table = persona_table
         self.contacts_table = contacts_table
+        self.podcasts_table = podcasts_table
         self.base_url = f'https://api.airtable.com/v0/{base_id}'
         self.headers = {
             'Authorization': f'Bearer {api_key}',
@@ -789,3 +791,161 @@ class AirtableAPI:
         except Exception as e:
             logger.error(f"Failed to delete contact {contact_id}: {e}")
             return False
+
+    # ── Podcasts table ────────────────────────────────────────
+
+    def podcast_exists(self, speaker_id: str, podcast_name: str) -> bool:
+        """Check if a podcast lead already exists (deduplication)."""
+        safe_name = podcast_name.replace("'", "\\'")
+        formula = (
+            f"AND({{speaker_id}} = '{speaker_id}', "
+            f"{{Podcast Name}} = '{safe_name}')"
+        )
+        params = {'filterByFormula': formula, 'pageSize': 1}
+        try:
+            resp = requests.get(
+                f'{self.base_url}/{self.podcasts_table}',
+                headers=self.headers,
+                params=params,
+                timeout=10,
+            )
+            resp.raise_for_status()
+            return len(resp.json().get('records', [])) > 0
+        except Exception as e:
+            logger.error(f"Podcast dedup check failed: {e}")
+            return False
+
+    def push_podcast(self, podcast: dict) -> Optional[dict]:
+        """Push a single podcast lead to the Podcasts table."""
+        speaker_id = podcast.get('speaker_id', '')
+        podcast_name = podcast.get('Podcast Name', '')
+
+        if speaker_id and podcast_name and self.podcast_exists(speaker_id, podcast_name):
+            logger.info(f"Skipping duplicate podcast: {podcast_name}")
+            return None
+
+        if 'Date Found' not in podcast:
+            podcast['Date Found'] = date.today().isoformat()
+        if 'Lead Status' not in podcast:
+            podcast['Lead Status'] = 'New'
+
+        payload = {'fields': clean_payload(podcast)}
+        try:
+            resp = requests.post(
+                f'{self.base_url}/{self.podcasts_table}',
+                headers=self.headers,
+                json=payload,
+                timeout=15,
+            )
+            if resp.status_code == 422:
+                logger.error(
+                    f"Airtable 422 for podcast '{podcast_name}': {resp.text}\n"
+                    f"Payload sent: {payload}"
+                )
+                return None
+            resp.raise_for_status()
+            record = resp.json()
+            logger.info(f"Pushed podcast: {podcast_name} (id={record.get('id')})")
+            return record
+        except Exception as e:
+            logger.error(f"Failed to push podcast '{podcast_name}': {e}")
+            return None
+
+    def get_podcasts(self, speaker_id: str = '',
+                     status: str = '', triage: str = '') -> list:
+        """Fetch podcast leads with optional filters."""
+        filters = []
+        if speaker_id:
+            filters.append(f"{{speaker_id}} = '{speaker_id}'")
+        if status:
+            filters.append(f"{{Lead Status}} = '{status}'")
+        if triage:
+            filters.append(f"{{Lead Triage}} = '{triage}'")
+
+        params = {}
+        if filters:
+            if len(filters) == 1:
+                params['filterByFormula'] = filters[0]
+            else:
+                params['filterByFormula'] = f"AND({', '.join(filters)})"
+
+        all_records = []
+        offset = None
+        while True:
+            if offset:
+                params['offset'] = offset
+            try:
+                resp = requests.get(
+                    f'{self.base_url}/{self.podcasts_table}',
+                    headers=self.headers,
+                    params=params,
+                    timeout=15,
+                )
+                resp.raise_for_status()
+                data = resp.json()
+                all_records.extend(data.get('records', []))
+                offset = data.get('offset')
+                if not offset:
+                    break
+            except Exception as e:
+                logger.error(f"Failed to fetch podcasts: {e}")
+                break
+        return all_records
+
+    def get_podcast_by_id(self, record_id: str) -> Optional[dict]:
+        """Fetch a single podcast by Airtable record ID."""
+        try:
+            resp = requests.get(
+                f'{self.base_url}/{self.podcasts_table}/{record_id}',
+                headers=self.headers,
+                timeout=10,
+            )
+            resp.raise_for_status()
+            return resp.json()
+        except Exception as e:
+            logger.error(f"Failed to fetch podcast {record_id}: {e}")
+            return None
+
+    def update_podcast(self, record_id: str, fields: dict) -> Optional[dict]:
+        """Update a podcast lead record."""
+        payload = {'fields': clean_payload(fields)}
+        try:
+            resp = requests.patch(
+                f'{self.base_url}/{self.podcasts_table}/{record_id}',
+                headers=self.headers,
+                json=payload,
+                timeout=10,
+            )
+            resp.raise_for_status()
+            return resp.json()
+        except Exception as e:
+            logger.error(f"Failed to update podcast {record_id}: {e}")
+            return None
+
+    def get_podcast_stats(self, speaker_id: str) -> dict:
+        """Get aggregated stats for a speaker's podcast leads."""
+        podcasts = self.get_podcasts(speaker_id=speaker_id)
+        stats = {
+            'total': len(podcasts),
+            'by_triage': {'RED': 0, 'YELLOW': 0, 'GREEN': 0},
+            'by_status': {},
+            'avg_score': 0,
+            'emails_found': 0,
+            'emails_verified': 0,
+        }
+        total_score = 0
+        for record in podcasts:
+            fields = record.get('fields', {})
+            triage = fields.get('Lead Triage', '')
+            if triage in stats['by_triage']:
+                stats['by_triage'][triage] += 1
+            status = fields.get('Lead Status', 'Unknown')
+            stats['by_status'][status] = stats['by_status'].get(status, 0) + 1
+            total_score += fields.get('Match Score', 0)
+            if fields.get('Contact Email'):
+                stats['emails_found'] += 1
+            if fields.get('Email Verified'):
+                stats['emails_verified'] += 1
+        if stats['total'] > 0:
+            stats['avg_score'] = round(total_score / stats['total'], 1)
+        return stats
