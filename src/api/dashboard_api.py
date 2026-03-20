@@ -1801,9 +1801,8 @@ def admin_login(body: AdminLogin):
 
 
 @app.get("/api/admin/overview")
-def admin_overview(request: Request):
+def admin_overview(_: None = Depends(verify_api_key)):
     """High-level business metrics."""
-    _check_admin(request)
     at = get_airtable()
 
     speakers = at.list_active_speakers()
@@ -1836,9 +1835,8 @@ def admin_overview(request: Request):
 
 
 @app.get("/api/admin/speakers/{speaker_id}/leads")
-def admin_speaker_leads(speaker_id: str, request: Request):
+def admin_speaker_leads(speaker_id: str, _: None = Depends(verify_api_key)):
     """Get all leads for a specific speaker (admin view)."""
-    _check_admin(request)
     at = get_airtable()
 
     records = at.get_leads(speaker_id=speaker_id)
