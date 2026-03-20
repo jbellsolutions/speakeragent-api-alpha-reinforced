@@ -82,3 +82,53 @@ def admin_list_speakers(_: None = Depends(verify_api_key)):
     return {"count": len(speakers), "speakers": speakers}
 
 
+@router.delete("/api/admin/speakers/{speaker_id}")
+def admin_delete_speaker(speaker_id: str, _: None = Depends(verify_api_key)):
+    """
+    Cascade-delete a speaker and all related records:
+    Conferences (leads), Podcasts, Speaker_Persona, Contacts, Onboarding_Checklist, Speakers.
+    """
+    at = _get_airtable()
+    results = {}
+
+    # 1. Delete conference leads
+    leads = at.get_leads(speaker_id=speaker_id)
+    leads_deleted = sum(1 for r in leads if at.delete_lead(r["id"]))
+    results["leads_deleted"] = leads_deleted
+
+    # 2. Delete podcast records
+    podcasts = at.get_podcasts(speaker_id=speaker_id)
+    podcasts_deleted = sum(1 for r in podcasts if at.delete_podcast(r["id"]))
+    results["podcasts_deleted"] = podcasts_deleted
+
+    # 3. Delete personas
+    personas = at.list_personas(speaker_id=speaker_id)
+    personas_deleted = sum(1 for p in personas if at.delete_persona(p.get("id", p.get("persona_id", ""))))
+    results["personas_deleted"] = personas_deleted
+
+    # 4. Delete contacts
+    contacts = at.get_contacts(speaker_id=speaker_id)
+    contacts_deleted = sum(1 for c in contacts if at.delete_contact(c.get("id", "")))
+    results["contacts_deleted"] = contacts_deleted
+
+    # 5. Delete onboarding checklist items
+    results["checklist_deleted"] = at.delete_checklist_items(speaker_id=speaker_id)
+
+    # 6. Delete the speaker record itself (find by speaker_id field)
+    speaker_records = at.list_active_speakers()
+    speaker_record_id = None
+    for r in speaker_records:
+        if r.get("fields", {}).get("speaker_id") == speaker_id:
+            speaker_record_id = r["id"]
+            break
+
+    if speaker_record_id:
+        results["speaker_deleted"] = at.delete_speaker(speaker_record_id)
+    else:
+        logger.warning(f"Speaker record not found for speaker_id={speaker_id}")
+        results["speaker_deleted"] = False
+
+    logger.info(f"[ADMIN] Deleted speaker {speaker_id}: {results}")
+    return {"speaker_id": speaker_id, "deleted": True, **results}
+
+

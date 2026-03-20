@@ -482,6 +482,61 @@ class AirtableAPI:
             logger.error(f"Failed to delete speaker {record_id}: {e}")
             return False
 
+    def delete_lead(self, record_id: str) -> bool:
+        """Delete a lead (conference) record by Airtable record ID."""
+        try:
+            resp = requests.delete(
+                f'{self.base_url}/{self.leads_table}/{record_id}',
+                headers=self.headers,
+                timeout=10,
+            )
+            resp.raise_for_status()
+            return True
+        except Exception as e:
+            logger.error(f"Failed to delete lead {record_id}: {e}")
+            return False
+
+    def delete_podcast(self, record_id: str) -> bool:
+        """Delete a podcast record by Airtable record ID."""
+        try:
+            resp = requests.delete(
+                f'{self.base_url}/{self.podcasts_table}/{record_id}',
+                headers=self.headers,
+                timeout=10,
+            )
+            resp.raise_for_status()
+            return True
+        except Exception as e:
+            logger.error(f"Failed to delete podcast {record_id}: {e}")
+            return False
+
+    def delete_checklist_items(self, speaker_id: str) -> int:
+        """Delete all onboarding checklist rows for a speaker. Returns count deleted."""
+        table = 'Onboarding_Checklist'
+        params = {'filterByFormula': f"{{speaker_id}} = '{speaker_id}'"}
+        deleted = 0
+        try:
+            resp = requests.get(
+                f'{self.base_url}/{table}',
+                headers=self.headers,
+                params=params,
+                timeout=10,
+            )
+            resp.raise_for_status()
+            for r in resp.json().get('records', []):
+                try:
+                    requests.delete(
+                        f'{self.base_url}/{table}/{r["id"]}',
+                        headers=self.headers,
+                        timeout=10,
+                    )
+                    deleted += 1
+                except Exception as e:
+                    logger.warning(f"Failed to delete checklist item {r['id']}: {e}")
+        except Exception as e:
+            logger.error(f"Failed to fetch checklist items for {speaker_id}: {e}")
+        return deleted
+
     # ── Speaker_Persona table ─────────────────────────────────
 
     def list_personas(self, speaker_id: str) -> List[dict]:
