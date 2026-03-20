@@ -1807,6 +1807,7 @@ def admin_overview(_: None = Depends(verify_api_key)):
 
     speakers = at.list_active_speakers()
     all_leads = at.get_leads()
+    all_podcasts = at.get_podcasts()
 
     total_score = 0
     leads_today = 0
@@ -1816,7 +1817,6 @@ def admin_overview(_: None = Depends(verify_api_key)):
     for r in all_leads:
         f = r.get('fields', {})
         total_score += f.get('Match Score', 0)
-        # Date Found is stored as ISO datetime
         df = f.get('Date Found', '')
         if isinstance(df, str) and df.startswith(today_str):
             leads_today += 1
@@ -1827,6 +1827,7 @@ def admin_overview(_: None = Depends(verify_api_key)):
     return {
         "total_speakers": len(speakers),
         "total_leads": len(all_leads),
+        "total_podcasts": len(all_podcasts),
         "avg_score": round(total_score / max(len(all_leads), 1), 1),
         "leads_today": leads_today,
         "triage_breakdown": triage_counts,
