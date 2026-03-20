@@ -394,21 +394,47 @@ def web_search(queries: list[str],
     2. SerpAPI (Google Search) — requires SERP_API_KEY
     3. Serper (Google Search) — requires SERPER_API_KEY
     4. Bing scraping — fallback when no API keys
-
-    NOTE: Web search is currently disabled. Returns seed URLs only.
     """
-    logger.info("[SEARCH] web_search is DISABLED — returning seed URLs only")
     all_urls = []
-    seen = set()
+    seen: set = set()
+
+    # Always load seed URLs first
     if seed_urls_path:
-        seed_urls = _load_seed_urls(seed_urls_path)
-        for u in seed_urls:
+        for u in _load_seed_urls(seed_urls_path):
             if u not in seen:
                 seen.add(u)
                 all_urls.append(u)
         logger.info(f"[SEARCH] Loaded {len(all_urls)} seed URLs")
+
+    # Pick backend based on available API keys
+    tavily_key = os.getenv('TAVILY_API_KEY', '')
+    serp_key = os.getenv('SERP_API_KEY', '')
+    serper_key = os.getenv('SERPER_API_KEY', '')
+
+    search_results: list[str] = []
+
+    if tavily_key:
+        logger.info("[SEARCH] Backend: Tavily")
+        search_results = _tavily_search(queries, results_per_query, delay)
+    elif serp_key:
+        logger.info("[SEARCH] Backend: SerpAPI (organic + news + events)")
+        search_results = _serpapi_search(queries, results_per_query, delay)
+        search_results += _serpapi_news_search(queries, min(results_per_query, 5), delay)
+        search_results += _serpapi_events_search(queries, delay)
+    elif serper_key:
+        logger.info("[SEARCH] Backend: Serper")
+        search_results = _serper_search(queries, results_per_query, delay)
+        search_results += _serper_news_search(queries, min(results_per_query, 5), delay)
     else:
-        logger.warning("[SEARCH] No seed_urls_path provided — returning empty list")
+        logger.info("[SEARCH] Backend: Bing (no API key configured)")
+        search_results = _bing_search(queries, results_per_query, delay)
+
+    for u in search_results:
+        if u not in seen:
+            seen.add(u)
+            all_urls.append(u)
+
+    logger.info(f"[SEARCH] Total unique URLs collected: {len(all_urls)}")
     return all_urls
 
 
