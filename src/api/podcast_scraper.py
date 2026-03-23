@@ -29,8 +29,9 @@ logger = logging.getLogger(__name__)
 
 APIFY_BASE_URL = 'https://api.apify.com/v2'
 ACTOR_ID = 'ryanclinton~podcast-directory-scraper'
-DEFAULT_POLL_INTERVAL = 60   # seconds between each status poll
-DEFAULT_TIMEOUT = 30 * 60    # 30 minutes in seconds
+DEFAULT_POLL_INTERVAL = 15   # seconds between each status poll
+DEFAULT_TIMEOUT = 10 * 60    # 10 minutes in seconds
+WAIT_FOR_FINISH = 300        # seconds to wait synchronously on the start call (Apify max)
 MAX_LEAD_WORKERS = 10        # concurrent items processed in thread pool
 
 
@@ -64,13 +65,21 @@ def extract_podcast_queries(profile: dict) -> list:
 # Start Apify run
 # ---------------------------------------------------------------------------
 
-def _start_apify_run(keywords: list, token: str) -> Optional[str]:
+def _start_apify_run(keywords: list, token: str) -> tuple[Optional[str], Optional[list]]:
     """POST to Apify to start a podcast-directory-scraper actor run.
 
-    Returns the run ID string on success, None on failure.
+    Uses waitForFinish={WAIT_FOR_FINISH} so the call blocks up to 5 minutes and
+    returns results immediately if the run completes within that window — avoiding
+    the need to poll and reducing exposure to Railway container restarts.
+
+    Returns:
+        (run_id, items) where:
+        - run_id is the Apify run ID (always set on success)
+        - items is the dataset list if the run already SUCCEEDED, else None
+          (caller should then poll using run_id)
     """
     url = f'{APIFY_BASE_URL}/acts/{ACTOR_ID}/runs'
-    params = {'token': token}
+    params = {'token': token, 'waitForFinish': WAIT_FOR_FINISH}
     payload = {
         'activeOnly': True,
         'includeEpisodes': False,
@@ -85,13 +94,12 @@ def _start_apify_run(keywords: list, token: str) -> Optional[str]:
 
     preview = keywords[:5]
     logger.info(
-        f"[APIFY] Starting actor run — {len(keywords)} searchTerms. "
+        f"[APIFY] Starting actor run — {len(keywords)} searchTerms (waitForFinish={WAIT_FOR_FINISH}s). "
         f"First 5: {preview}{'...' if len(keywords) > 5 else ''}"
     )
-    logger.debug(f"[APIFY] POST {url} with {len(keywords)} searchTerms")
 
     try:
-        resp = requests.post(url, params=params, json=payload, timeout=30)
+        resp = requests.post(url, params=params, json=payload, timeout=WAIT_FOR_FINISH + 30)
         logger.info(f"[APIFY] Start run response — HTTP {resp.status_code}")
 
         if resp.status_code not in (200, 201):
@@ -99,25 +107,49 @@ def _start_apify_run(keywords: list, token: str) -> Optional[str]:
                 f"[APIFY] Failed to start run — HTTP {resp.status_code}: "
                 f"{resp.text[:400]}"
             )
-            return None
+            return None, None
 
         data = resp.json()
-        run_id = (data.get('data') or {}).get('id', '')
+        run_data = data.get('data') or {}
+        run_id = run_data.get('id', '')
         if not run_id:
             logger.error(
                 f"[APIFY] Start run response missing run ID. Full response: {data}"
             )
-            return None
+            return None, None
 
-        logger.info(f"[APIFY] Actor run started successfully — run_id={run_id}")
-        return run_id
+        run_status = run_data.get('status', 'UNKNOWN')
+        logger.info(f"[APIFY] Actor run started — run_id={run_id} status={run_status}")
+
+        # If the run finished within the waitForFinish window, fetch items immediately
+        if run_status == 'SUCCEEDED':
+            logger.info(f"[APIFY] Run completed within waitForFinish window — fetching dataset")
+            items_url = f'{APIFY_BASE_URL}/actor-runs/{run_id}/dataset/items'
+            try:
+                items_resp = requests.get(items_url, params={'token': token}, timeout=30)
+                if items_resp.status_code == 200:
+                    items = items_resp.json()
+                    logger.info(f"[APIFY] Received {len(items)} items immediately (no polling needed)")
+                    return run_id, items if isinstance(items, list) else []
+                else:
+                    logger.warning(f"[APIFY] Dataset fetch HTTP {items_resp.status_code} — will fall back to polling")
+            except Exception as e:
+                logger.warning(f"[APIFY] Dataset fetch error after immediate SUCCEEDED: {e} — falling back to polling")
+
+        if run_status in ('FAILED', 'ABORTED', 'ABORTING', 'TIMED-OUT'):
+            logger.error(f"[APIFY] Run {run_id} ended with terminal status {run_status} — aborting")
+            return run_id, None
+
+        # Still RUNNING/READY after the wait window — caller must poll
+        logger.info(f"[APIFY] Run still {run_status} after {WAIT_FOR_FINISH}s — polling required")
+        return run_id, None
 
     except requests.exceptions.Timeout:
-        logger.error("[APIFY] Timeout (30s) while starting actor run")
-        return None
+        logger.error(f"[APIFY] Timeout ({WAIT_FOR_FINISH + 30}s) while starting actor run")
+        return None, None
     except Exception as e:
         logger.error(f"[APIFY] Unexpected error starting actor run: {e}", exc_info=True)
-        return None
+        return None, None
 
 
 # ---------------------------------------------------------------------------
@@ -793,25 +825,28 @@ def run_apify_podcast_scraper(
             )
             return
 
-        # Step 2: Start the Apify actor run
-        run_id = _start_apify_run(keywords, token)
+        # Step 2: Start the Apify actor run (blocks up to WAIT_FOR_FINISH seconds)
+        run_id, items = _start_apify_run(keywords, token)
         if not run_id:
             logger.error(
                 f"[APIFY] Failed to start actor run for speaker={speaker_id} — aborting"
             )
             return
 
-        # Step 3: Poll for results with 30-minute timeout
-        logger.info(
-            f"[APIFY] Polling for results — run_id={run_id} "
-            f"timeout={DEFAULT_TIMEOUT}s interval={DEFAULT_POLL_INTERVAL}s"
-        )
-        items = _poll_for_results(
-            run_id=run_id,
-            token=token,
-            timeout_sec=DEFAULT_TIMEOUT,
-            poll_interval_sec=DEFAULT_POLL_INTERVAL,
-        )
+        # Step 3: If items not already returned (run still in progress), poll for results
+        if items is None:
+            logger.info(
+                f"[APIFY] Polling for results — run_id={run_id} "
+                f"timeout={DEFAULT_TIMEOUT}s interval={DEFAULT_POLL_INTERVAL}s"
+            )
+            items = _poll_for_results(
+                run_id=run_id,
+                token=token,
+                timeout_sec=DEFAULT_TIMEOUT,
+                poll_interval_sec=DEFAULT_POLL_INTERVAL,
+            )
+        else:
+            logger.info(f"[APIFY] Skipping poll — items already received from start call")
 
         if items is None:
             logger.error(
