@@ -552,9 +552,10 @@ def update_lead_status(lead_id: str, body: StatusUpdate, _: None = Depends(verif
         raise HTTPException(status_code=500, detail="Failed to update lead")
 
     if body.status == 'Contacted':
+        email_from = os.getenv('EMAIL_FROM', 'tony@speakeragent.ai')
         threading.Thread(
             target=_send_outreach_email,
-            args=(at, lead_id, result.get('fields', {})),
+            args=(email_from, at, lead_id, result.get('fields', {})),
             daemon=True,
         ).start()
 
@@ -653,6 +654,15 @@ def trigger_scout(
             daemon=True,
         )
         thread.start()
+
+        # Also run podcast scout in parallel (always — not gated on ENABLE_PODCAST_SCOUT)
+        podcast_thread = threading.Thread(
+            target=_run_podcast_scout_for_speaker,
+            args=(speaker_id, profile_path),
+            daemon=True,
+        )
+        podcast_thread.start()
+
         return {
             "status": "started",
             "speaker_id": speaker_id,
@@ -706,16 +716,30 @@ def get_personas_by_email(email: str, _: None = Depends(verify_api_key)):
 # ── Podcast Scout ──────────────────────────────────────────
 
 @app.post("/api/podcast-scout/run")
-def trigger_podcast_scout(speaker_id: str = Query(...), _: None = Depends(verify_api_key)):
+def trigger_podcast_scout(
+    speaker_id: str = Query(...),
+    persona_id: Optional[str] = Query(None),
+    _: None = Depends(verify_api_key),
+):
     """Manually trigger a podcast scout run for a speaker."""
-    profile_path = f"config/speaker_profiles/{speaker_id}.json"
+    if persona_id:
+        profile_path = f"config/speaker_profiles/{speaker_id}_{persona_id}.json"
+    else:
+        # Look up the speaker's first persona to build the correct profile path
+        at = get_airtable()
+        persona = at.get_persona(speaker_id)
+        pid = persona['id'] if persona else ''
+        profile_path = (
+            f"config/speaker_profiles/{speaker_id}_{pid}.json"
+            if pid else f"config/speaker_profiles/{speaker_id}.json"
+        )
     thread = threading.Thread(
         target=_run_podcast_scout_for_speaker,
         args=(speaker_id, profile_path),
         daemon=True,
     )
     thread.start()
-    return {"status": "started", "speaker_id": speaker_id}
+    return {"status": "started", "speaker_id": speaker_id, "persona_id": persona_id}
 
 
 @app.get("/api/podcasts")

@@ -182,13 +182,39 @@ def create_profile_and_run_scout(
         profile_path = save_profile(speaker_id, profile, persona_record_id)
         logger.info(f'[PROFILE] Saved → {profile_path}')
 
-        # Step 1: Run Apify podcast scraper first — scout runs only after this completes
-        from src.api.podcast_scraper import run_apify_podcast_scraper
-        logger.info(f'[PROFILE] Starting Apify podcast scraper for {speaker_id} — scout will wait')
-        run_apify_podcast_scraper(speaker_id, profile, persona_record_id)
-        logger.info(f'[PROFILE] Apify podcast scraper finished for {speaker_id}')
+        import threading as _threading
 
-        # Scout is disabled — Apify handles the full pipeline (scoring, pitch, contacts, leads)
+        # Run conference scout and Apify podcast scraper in parallel for speed
+        def _run_conference_scout():
+            try:
+                from src.agent.scout import run_scout
+                logger.info(f'[PROFILE] Starting conference scout for {speaker_id}')
+                run_scout(
+                    profile_path=profile_path,
+                    speaker_id=speaker_id,
+                    persona_record_id=persona_record_id,
+                )
+                logger.info(f'[PROFILE] Conference scout finished for {speaker_id}')
+            except Exception as _e:
+                logger.error(f'[PROFILE] Conference scout failed for {speaker_id}: {_e}', exc_info=True)
+
+        def _run_podcast_scraper():
+            try:
+                from src.api.podcast_scraper import run_apify_podcast_scraper
+                logger.info(f'[PROFILE] Starting Apify podcast scraper for {speaker_id}')
+                run_apify_podcast_scraper(speaker_id, profile, persona_record_id)
+                logger.info(f'[PROFILE] Apify podcast scraper finished for {speaker_id}')
+            except Exception as _e:
+                logger.error(f'[PROFILE] Apify podcast scraper failed for {speaker_id}: {_e}', exc_info=True)
+
+        conf_thread = _threading.Thread(target=_run_conference_scout, daemon=True)
+        pod_thread = _threading.Thread(target=_run_podcast_scraper, daemon=True)
+        conf_thread.start()
+        pod_thread.start()
+        # Wait for both so the caller (daemon thread) knows when work is done
+        conf_thread.join()
+        pod_thread.join()
+        logger.info(f'[PROFILE] Both scouts completed for {speaker_id}')
 
     except Exception as e:
         logger.error(f'[PROFILE] Failed for {speaker_id}: {e}', exc_info=True)
