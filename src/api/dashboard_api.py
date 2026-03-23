@@ -10,6 +10,8 @@ import os
 import sys
 import threading
 import uuid
+
+import bcrypt
 from contextlib import asynccontextmanager
 from datetime import date
 from pathlib import Path
@@ -408,6 +410,7 @@ class SpeakerUpdate(BaseModel):
 class SpeakerRegistration(BaseModel):
     full_name: str
     email: str
+    password: Optional[str] = None
     tagline: Optional[str] = None
     bio: Optional[str] = None
     topics: Optional[List[SpeakerTopic]] = None
@@ -424,7 +427,6 @@ class SpeakerRegistration(BaseModel):
     conference_tier: Optional[str] = None
     zip_code: Optional[str] = None
     attachments: Optional[List[EmailAttachment]] = None
-    # persona_name: Optional[str] = None
 
 
 # ── Health ──────────────────────────────────────────────────
@@ -552,10 +554,9 @@ def update_lead_status(lead_id: str, body: StatusUpdate, _: None = Depends(verif
         raise HTTPException(status_code=500, detail="Failed to update lead")
 
     if body.status == 'Contacted':
-        email_from = os.getenv('EMAIL_FROM', 'tony@speakeragent.ai')
         threading.Thread(
             target=_send_outreach_email,
-            args=(email_from, at, lead_id, result.get('fields', {})),
+            args=(at, lead_id, result.get('fields', {})),
             daemon=True,
         ).start()
 
@@ -654,15 +655,6 @@ def trigger_scout(
             daemon=True,
         )
         thread.start()
-
-        # Also run podcast scout in parallel (always — not gated on ENABLE_PODCAST_SCOUT)
-        podcast_thread = threading.Thread(
-            target=_run_podcast_scout_for_speaker,
-            args=(speaker_id, profile_path),
-            daemon=True,
-        )
-        podcast_thread.start()
-
         return {
             "status": "started",
             "speaker_id": speaker_id,
@@ -716,30 +708,16 @@ def get_personas_by_email(email: str, _: None = Depends(verify_api_key)):
 # ── Podcast Scout ──────────────────────────────────────────
 
 @app.post("/api/podcast-scout/run")
-def trigger_podcast_scout(
-    speaker_id: str = Query(...),
-    persona_id: Optional[str] = Query(None),
-    _: None = Depends(verify_api_key),
-):
+def trigger_podcast_scout(speaker_id: str = Query(...), _: None = Depends(verify_api_key)):
     """Manually trigger a podcast scout run for a speaker."""
-    if persona_id:
-        profile_path = f"config/speaker_profiles/{speaker_id}_{persona_id}.json"
-    else:
-        # Look up the speaker's first persona to build the correct profile path
-        at = get_airtable()
-        persona = at.get_persona(speaker_id)
-        pid = persona['id'] if persona else ''
-        profile_path = (
-            f"config/speaker_profiles/{speaker_id}_{pid}.json"
-            if pid else f"config/speaker_profiles/{speaker_id}.json"
-        )
+    profile_path = f"config/speaker_profiles/{speaker_id}.json"
     thread = threading.Thread(
         target=_run_podcast_scout_for_speaker,
         args=(speaker_id, profile_path),
         daemon=True,
     )
     thread.start()
-    return {"status": "started", "speaker_id": speaker_id, "persona_id": persona_id}
+    return {"status": "started", "speaker_id": speaker_id}
 
 
 @app.get("/api/podcasts")
@@ -800,14 +778,23 @@ def update_podcast_status(podcast_id: str, body: StatusUpdate, _: None = Depends
 
 # ── Email ──────────────────────────────────────────────────
 
-def _send_welcome_email(emailTo: str, full_name: str, speaker_id: str, attachments: Optional[List[EmailAttachment]] = None):
+def _send_welcome_email(emailTo: str, full_name: str, speaker_id: str, attachments: Optional[List[EmailAttachment]] = None, password: Optional[str] = None):
     """Send a welcome email to a newly registered speaker."""
     frontend_url = os.getenv('FRONTEND_URL', 'https://frontend-production-4a8a.up.railway.app')
+
+    credentials_block = ''
+    if password:
+        credentials_block = f'''
+  <div style="background:#f0f4ff;border:1px solid #c7d7f8;border-radius:8px;padding:16px 20px;margin:0 0 24px 0;">
+    <p style="margin:0 0 8px 0;font-weight:bold;color:#1e40af;">Your Login Credentials</p>
+    <p style="margin:0 0 4px 0;">Email: <strong>{emailTo}</strong></p>
+    <p style="margin:0;">Password: <strong>{password}</strong></p>
+  </div>'''
 
     html_content = f'''
 <div style="font-family:Arial,sans-serif;font-size:15px;line-height:1.7;color:#1a1a1a;max-width:600px;">
   <h2 style="color:#1e40af;margin-bottom:8px;">Welcome to SpeakerAgent.AI, {full_name}!</h2>
-  <p style="margin:0 0 16px 0;">We're thrilled to have you on board. Your profile is all set up and our AI Scout is already being configured to find speaking engagements that match your expertise.</p>
+  <p style="margin:0 0 16px 0;">We're thrilled to have you on board. Your profile is all set up and our AI Scout is already being configured to find speaking engagements that match your expertise.</p>{credentials_block}
   <p style="margin:0 0 24px 0;">You'll start seeing curated leads in your dashboard soon — conferences, podcasts, and corporate events tailored specifically to your topics and industry.</p>
   <p style="margin:0 0 24px 0;">
     <a href="{frontend_url}" style="background:#1e40af;color:#fff;padding:12px 24px;border-radius:6px;text-decoration:none;font-weight:bold;">Go to Your Dashboard</a>
@@ -995,6 +982,11 @@ def register_speaker(body: SpeakerRegistration):
     short_uuid = uuid.uuid4().hex[:8]
     speaker_id = f"{name_slug}_{short_uuid}"
 
+    # Hash password if provided
+    password_hash = ''
+    if body.password:
+        password_hash = bcrypt.hashpw(body.password.encode('utf-8'), bcrypt.gensalt()).decode('utf-8')
+
     # Create Speakers row — identity + billing only
     speaker_fields = {
         'speaker_id': speaker_id,
@@ -1005,6 +997,7 @@ def register_speaker(body: SpeakerRegistration):
         'scouts_reset_date': date.today().isoformat(),
         'status': 'active',
         'created_at': date.today().isoformat(),
+        'password_hash': password_hash,
     }
     record = at.create_speaker(speaker_fields)
     if not record:
@@ -1044,10 +1037,10 @@ def register_speaker(body: SpeakerRegistration):
             daemon=True,
         ).start()
 
-    # Send welcome email with speaker_id (non-blocking)
+    # Send welcome email with speaker_id and credentials (non-blocking)
     threading.Thread(
         target=_send_welcome_email,
-        args=(body.email, body.full_name, speaker_id, body.attachments),
+        args=(body.email, body.full_name, speaker_id, body.attachments, body.password),
         daemon=True,
     ).start()
 
@@ -1822,6 +1815,37 @@ def admin_login(body: AdminLogin):
     if body.password != admin_pw:
         raise HTTPException(status_code=401, detail="Invalid password")
     return {"status": "ok"}
+
+
+class SpeakerLogin(BaseModel):
+    email: str
+    password: str
+
+
+@app.post("/api/auth/login")
+def speaker_login(body: SpeakerLogin):
+    """Verify speaker email + password. Returns speaker_id on success."""
+    at = get_airtable()
+    records = at.list_speakers_by_email(body.email)
+    if not records:
+        raise HTTPException(status_code=401, detail="Invalid email or password")
+    record = records[0]
+    fields = record.get('fields', {})
+    stored_hash = fields.get('password_hash', '')
+    if not stored_hash:
+        raise HTTPException(status_code=401, detail="No password set for this account")
+    try:
+        match = bcrypt.checkpw(body.password.encode('utf-8'), stored_hash.encode('utf-8'))
+    except Exception:
+        raise HTTPException(status_code=500, detail="Password verification error")
+    if not match:
+        raise HTTPException(status_code=401, detail="Invalid email or password")
+    return {
+        "status": "ok",
+        "speaker_id": fields.get('speaker_id'),
+        "full_name": fields.get('full_name'),
+        "email": fields.get('email'),
+    }
 
 
 @app.get("/api/admin/overview")
