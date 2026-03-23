@@ -300,6 +300,9 @@ def generate_search_queries(profile: dict) -> list[tuple[str, str]]:
 
     queries = []
 
+    # Derive primary_title early — used in both conference and podcast queries
+    primary_title = title.split(',')[0].strip() if title else (keywords[0] if keywords else name or 'speaker')
+
     # 1. Conferences — call for speakers (vary keywords + industries)
     for i in range(min(4, len(keywords))):
         kw = keywords[i]
@@ -321,7 +324,6 @@ def generate_search_queries(profile: dict) -> list[tuple[str, str]]:
 
     # 4. Title / credential angle — targets conferences that search by expertise
     if title:
-        primary_title = title.split(',')[0].strip()
         queries.append((f'"{primary_title}" "call for speakers" {year}', 'Conference'))
         queries.append((f'{primary_title} conference speaker {year}', 'Conference'))
     if credentials:
@@ -412,22 +414,30 @@ def web_search(queries: list[str],
     serper_key = os.getenv('SERPER_API_KEY', '')
 
     search_results: list[str] = []
+    backends_used: list[str] = []
 
+    # Use ALL available search backends — they each surface different results
     if tavily_key:
         logger.info("[SEARCH] Backend: Tavily")
-        search_results = _tavily_search(queries, results_per_query, delay)
-    elif serp_key:
+        search_results += _tavily_search(queries, results_per_query, delay)
+        backends_used.append('Tavily')
+    if serp_key:
         logger.info("[SEARCH] Backend: SerpAPI (organic + news + events)")
-        search_results = _serpapi_search(queries, results_per_query, delay)
+        search_results += _serpapi_search(queries, results_per_query, delay)
         search_results += _serpapi_news_search(queries, min(results_per_query, 5), delay)
         search_results += _serpapi_events_search(queries, delay)
-    elif serper_key:
-        logger.info("[SEARCH] Backend: Serper")
-        search_results = _serper_search(queries, results_per_query, delay)
+        backends_used.append('SerpAPI')
+    if serper_key:
+        logger.info("[SEARCH] Backend: Serper (organic + news)")
+        search_results += _serper_search(queries, results_per_query, delay)
         search_results += _serper_news_search(queries, min(results_per_query, 5), delay)
-    else:
-        logger.info("[SEARCH] Backend: Bing (no API key configured)")
+        backends_used.append('Serper')
+    if not search_results:
+        logger.info("[SEARCH] Fallback: Bing (no API results from any backend)")
         search_results = _bing_search(queries, results_per_query, delay)
+        backends_used.append('Bing')
+
+    logger.info(f"[SEARCH] Backends used: {', '.join(backends_used)} — {len(search_results)} raw results")
 
     for u in search_results:
         if u not in seen:
