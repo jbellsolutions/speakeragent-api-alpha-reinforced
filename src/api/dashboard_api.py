@@ -1767,7 +1767,7 @@ def dashboard(
     type: Optional[str] = Query(None, description="Filter by lead type: Conference, Podcast, Corporate Events, Local Events, Other"),
     _: None = Depends(verify_api_key),
 ):
-    """Combined dashboard data: profile + stats + top leads."""
+    """Combined dashboard data: profile + stats + top leads. """
     at = get_airtable()
 
     # Resolve persona
