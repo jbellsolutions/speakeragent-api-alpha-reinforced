@@ -324,7 +324,11 @@ def run_scout(
             for i, (url, et) in enumerate(url_items)
         }
         for future in as_completed(futures):
-            res = future.result()
+            try:
+                res = future.result()
+            except Exception as exc:
+                _log(f"[SCOUT] URL processing failed with exception: {exc}")
+                continue
             if res is None:
                 continue
             with lock:
