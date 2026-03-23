@@ -16,6 +16,7 @@ from config.settings import Settings
 from src.agent.scraper import generate_search_queries, web_search, scrape_page
 from src.agent.scoring import score_lead_with_claude, classify_triage
 from src.agent.pitch import generate_hook
+from src.agent.email_writer import generate_outreach_email
 from src.agent.verifier import verify_lead
 from src.api.airtable import AirtableAPI
 
@@ -212,6 +213,8 @@ def run_scout(
 
         hook = ''
         cta = ''
+        email_subject = ''
+        email_body = ''
         if match_score >= 35:
             pitch_result = generate_hook(
                 profile=profile,
@@ -223,8 +226,44 @@ def run_scout(
             hook = pitch_result.get('hook', '')
             cta = pitch_result.get('cta', '')
             _log(f"[SCOUT] [{idx}] Hook generated ({len(hook)} chars)")
+
+            # Three-agent email copy pipeline
+            try:
+                event_date_raw = scraped.get('event_date_raw', '')
+                email_result = generate_outreach_email(
+                    profile=profile,
+                    lead={
+                        'conference_name': conf_name,
+                        'event_type': event_type,
+                        'description': scraped.get('description', ''),
+                        'audience': _guess_audience_label(scraped),
+                        'location': scraped.get('location', ''),
+                        'event_date': event_date_raw,
+                        'url': url,
+                        'best_topic': best_topic,
+                    },
+                    api_key=settings.CLAUDE_API_KEY,
+                    model=settings.CLAUDE_MODEL,
+                )
+                email_subject = email_result.get('email_subject', '')
+                email_body = email_result.get('email_body', '')
+                auth_score = email_result.get('authenticity_score', 0)
+                ed_score = email_result.get('editorial_score', 0)
+                revisions = email_result.get('revision_count', 0)
+                _log(
+                    f"[SCOUT] [{idx}] Email drafted "
+                    f"(auth={auth_score}/10, editorial={ed_score}/10, revisions={revisions})"
+                )
+            except Exception as email_err:
+                logger.error(f"[SCOUT] [{idx}] Email writer failed: {email_err}")
         else:
-            _log(f"[SCOUT] [{idx}] Hook SKIPPED (RED lead, score < 35)")
+            _log(f"[SCOUT] [{idx}] Hook + email SKIPPED (RED lead, score < 35)")
+
+        # ── Contact extraction — always find something ──────────────────
+        contact_email = _extract_contact_email(scraped, url)
+        contact_linkedin = ''
+        if scraped.get('linkedin_links'):
+            contact_linkedin = scraped['linkedin_links'][0]
 
         lead_payload = {
             'Conference Name': conf_name,
@@ -236,18 +275,19 @@ def run_scout(
             'Suggested Talk': best_topic,
             'The Hook': hook,
             'CTA': cta,
+            'Email Subject': email_subject,
+            'Email Draft': email_body,
             'Lead Status': 'New',
             'speaker_id': speaker_id,
             'Verification Status': verification['status'],
             'Verification Notes': verification.get('notes', ''),
             'Type': event_type,
+            'Contact Email': contact_email,
         }
+        if contact_linkedin:
+            lead_payload['Contact LinkedIn'] = contact_linkedin
         if scraped.get('location'):
             lead_payload['Event Location'] = scraped['location']
-        if scraped.get('emails'):
-            lead_payload['Contact Email'] = scraped['emails'][0]
-        if scraped.get('linkedin_links'):
-            lead_payload['Contact LinkedIn'] = scraped['linkedin_links'][0]
         if scraped.get('guest_form_url'):
             lead_payload['Guest Form URL'] = scraped['guest_form_url']
         if persona_record_id:
@@ -317,6 +357,58 @@ def run_scout(
          f"RED={summary['triage_counts']['RED']}")
 
     return summary
+
+
+def _extract_contact_email(scraped: dict, url: str) -> str:
+    """Always return a contact email — scraped first, then domain-derived fallback.
+
+    Priority:
+    1. Real email found on the page
+    2. Common contact patterns derived from the site domain (info@, contact@, speakers@)
+    """
+    from urllib.parse import urlparse
+
+    emails = scraped.get('emails', [])
+    if emails:
+        return emails[0]
+
+    # Derive a best-guess contact from the domain
+    try:
+        parsed = urlparse(url if url.startswith('http') else f'https://{url}')
+        domain = parsed.netloc.replace('www.', '').strip()
+        if domain:
+            # For podcasts, 'guest@' is the most logical guess
+            event_type_hint = scraped.get('full_text', '').lower()
+            if any(kw in event_type_hint for kw in ['podcast', 'episode', 'host', 'guest']):
+                return f'guest@{domain}'
+            # For conferences, speakers@ or info@
+            if any(kw in event_type_hint for kw in ['conference', 'summit', 'symposium', 'call for speakers']):
+                return f'speakers@{domain}'
+            return f'info@{domain}'
+    except Exception:
+        pass
+
+    return ''
+
+
+def _guess_audience_label(scraped: dict) -> str:
+    """Infer a human-readable audience label from scraped page text."""
+    text = scraped.get('full_text', '').lower()
+    if any(kw in text for kw in ['physician', 'doctor', 'clinician', 'nurse', 'medical']):
+        return 'Healthcare professionals'
+    if any(kw in text for kw in ['executive', 'ceo', 'cfo', 'leadership', 'c-suite']):
+        return 'Business executives'
+    if any(kw in text for kw in ['student', 'resident', 'fellow', 'trainee']):
+        return 'Students and trainees'
+    if any(kw in text for kw in ['pharma', 'pharmaceutical', 'biotech']):
+        return 'Pharmaceutical and biotech professionals'
+    if any(kw in text for kw in ['wellness', 'hr ', 'human resource']):
+        return 'Corporate wellness and HR leaders'
+    if any(kw in text for kw in ['entrepreneur', 'startup', 'founder']):
+        return 'Entrepreneurs and founders'
+    if any(kw in text for kw in ['nonprofit', 'non-profit', 'ngo', 'charity']):
+        return 'Nonprofit and social sector leaders'
+    return 'Industry professionals'
 
 
 def _parse_date_to_iso(date_str: str) -> Optional[str]:
