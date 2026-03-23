@@ -238,7 +238,7 @@ def _run_scout_for_speaker(
 
 
 def _run_podcast_scout_for_speaker(speaker_id: str, profile_path: str):
-    """Run podcast scout pipeline for a single speaker."""
+    """Run podcast scout pipeline (PodcastIndex/iTunes/ListenNotes) for a single speaker."""
     try:
         from src.agent.podcast_scout import run_podcast_scout
         profile_path = _ensure_profile_exists(speaker_id, profile_path)
@@ -257,6 +257,20 @@ def _run_podcast_scout_for_speaker(speaker_id: str, profile_path: str):
     except Exception as e:
         logger.error(f"[PODCAST] Failed for {speaker_id}: {e}", exc_info=True)
         return {'error': str(e)}
+
+
+def _run_apify_scraper_for_speaker(speaker_id: str, profile_path: str, persona_record_id: str = ''):
+    """Run the Apify podcast directory scraper for a single speaker."""
+    try:
+        from src.api.podcast_scraper import run_apify_podcast_scraper
+        profile_path = _ensure_profile_exists(speaker_id, profile_path)
+        logger.info(f"[APIFY] Starting Apify podcast scraper for {speaker_id}")
+        with open(profile_path) as f:
+            profile = json.load(f)
+        run_apify_podcast_scraper(speaker_id, profile, persona_record_id)
+        logger.info(f"[APIFY] Apify podcast scraper finished for {speaker_id}")
+    except Exception as e:
+        logger.error(f"[APIFY] Scraper failed for {speaker_id}: {e}", exc_info=True)
 
 
 def _run_daily_scout():
@@ -685,13 +699,20 @@ def trigger_scout(
         )
         thread.start()
 
-        # Also run podcast scout in parallel (always — not gated on ENABLE_PODCAST_SCOUT)
+        # Run both podcast sources in parallel alongside the conference scout
         podcast_thread = threading.Thread(
             target=_run_podcast_scout_for_speaker,
             args=(speaker_id, profile_path),
             daemon=True,
         )
         podcast_thread.start()
+
+        apify_thread = threading.Thread(
+            target=_run_apify_scraper_for_speaker,
+            args=(speaker_id, profile_path, persona_id or ''),
+            daemon=True,
+        )
+        apify_thread.start()
 
         return {
             "status": "started",
