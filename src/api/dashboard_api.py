@@ -156,23 +156,34 @@ def _check_and_reset_plan(speaker_id: str) -> Optional[tuple]:
         return None
 
 
-def _run_scout_for_speaker(speaker_id: str, profile_path: str, persona_record_id: str = ''):
+def _run_scout_for_speaker(speaker_id: str, profile_path: str, persona_record_id: str = '', skip_quota_check: bool = False):
     """Run scout pipeline for a single speaker/persona.
 
     persona_record_id: Airtable record ID of the Speaker_Persona row to update
     scout_status on. If omitted, falls back to the first persona for the speaker.
+    skip_quota_check: If True, skip the plan quota check (already checked by caller).
     """
     try:
+        logger.info(f"[SCOUT] Thread started for {speaker_id} | profile={profile_path} | persona={persona_record_id}")
         from src.agent.scout import run_scout
         # Ensure profile exists (rebuild from Airtable if container was redeployed)
         profile_path = _ensure_profile_exists(speaker_id, profile_path)
+        logger.info(f"[SCOUT] Profile resolved: {profile_path} (exists={Path(profile_path).exists()})")
 
-        # Check plan quota (weekly reset included)
+        # Check plan quota (weekly reset included) — skip if caller already checked
         plan = _check_and_reset_plan(speaker_id)
         if plan is None:
             logger.info(f"[SCOUT] Skipping {speaker_id}: weekly quota exhausted or no plan")
-            return {'skipped': 'quota_exhausted'}
-        record, _, scouts_used, max_leads_per_run = plan
+            if skip_quota_check:
+                logger.warning(f"[SCOUT] Caller said skip_quota_check but plan returned None — running anyway with defaults")
+                # Use defaults so the scout still runs when triggered manually
+                max_leads_per_run = Settings.MAX_LEADS_PER_RUN
+                scouts_used = 0
+                record = None
+            else:
+                return {'skipped': 'quota_exhausted'}
+        else:
+            record, _, scouts_used, max_leads_per_run = plan
 
         at = get_airtable()
         # Resolve which persona row to stamp scout_status on
@@ -207,12 +218,15 @@ def _run_scout_for_speaker(speaker_id: str, profile_path: str, persona_record_id
         )
 
         # Increment scouts_used in Airtable
-        new_count = scouts_used + 1
-        update_result = at.update_speaker(record['id'], {'scouts_used': new_count})
-        if update_result:
-            logger.info(f"[SCOUT] scouts_used updated to {new_count} for {speaker_id}")
+        if record:
+            new_count = scouts_used + 1
+            update_result = at.update_speaker(record['id'], {'scouts_used': new_count})
+            if update_result:
+                logger.info(f"[SCOUT] scouts_used updated to {new_count} for {speaker_id}")
+            else:
+                logger.warning(f"[SCOUT] Failed to update scouts_used for {speaker_id} — check Airtable field name/type")
         else:
-            logger.warning(f"[SCOUT] Failed to update scouts_used for {speaker_id} — check Airtable field name/type")
+            logger.warning(f"[SCOUT] No speaker record — skipping scouts_used increment for {speaker_id}")
 
         return summary
     except Exception as e:
@@ -638,9 +652,9 @@ def trigger_scout(
                 detail=f"Scout quota exhausted ({scouts_used}/{max_scout_runs} runs used). Resets weekly.",
             )
 
-        # Resolve profile path: per-persona file if persona_id provided, else default
+        # Resolve profile path: per-persona file if persona_id provided, else look up default persona
+        at = get_airtable()
         if persona_id:
-            at = get_airtable()
             persona = at.get_persona_by_id(persona_id)
             if not persona:
                 raise HTTPException(status_code=404, detail="Persona not found")
@@ -648,11 +662,22 @@ def trigger_scout(
                 raise HTTPException(status_code=403, detail="Persona does not belong to this speaker")
             profile_path = f"config/speaker_profiles/{speaker_id}_{persona_id}.json"
         else:
-            profile_path = f"config/speaker_profiles/{speaker_id}.json"
+            # Look up the speaker's default persona to get the correct profile path
+            # (profiles are saved as {speaker_id}_{persona_record_id}.json)
+            persona = at.get_persona(speaker_id)
+            if persona:
+                persona_id = persona['id']
+                profile_path = f"config/speaker_profiles/{speaker_id}_{persona_id}.json"
+                logger.info(f"[SCOUT] Resolved default persona {persona_id} for {speaker_id}")
+            else:
+                logger.warning(f"[SCOUT] No persona found for {speaker_id}, using fallback profile path")
+                profile_path = f"config/speaker_profiles/{speaker_id}.json"
 
+        logger.info(f"[SCOUT] Manual trigger: speaker={speaker_id} persona={persona_id} profile={profile_path}")
         thread = threading.Thread(
             target=_run_scout_for_speaker,
             args=(speaker_id, profile_path, persona_id or ''),
+            kwargs={'skip_quota_check': True},
             daemon=True,
         )
         thread.start()
