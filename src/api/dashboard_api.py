@@ -156,12 +156,18 @@ def _check_and_reset_plan(speaker_id: str) -> Optional[tuple]:
         return None
 
 
-def _run_scout_for_speaker(speaker_id: str, profile_path: str, persona_record_id: str = '', skip_quota_check: bool = False):
+def _run_scout_for_speaker(
+    speaker_id: str,
+    profile_path: str,
+    persona_record_id: str = '',
+    max_leads_per_run: Optional[int] = None,
+):
     """Run scout pipeline for a single speaker/persona.
 
     persona_record_id: Airtable record ID of the Speaker_Persona row to update
     scout_status on. If omitted, falls back to the first persona for the speaker.
-    skip_quota_check: If True, skip the plan quota check (already checked by caller).
+    max_leads_per_run: When provided by the caller (manual trigger), skip the
+    internal quota check. When None (cron), run the internal quota check.
     """
     try:
         logger.info(f"[SCOUT] Thread started for {speaker_id} | profile={profile_path} | persona={persona_record_id}")
@@ -170,20 +176,17 @@ def _run_scout_for_speaker(speaker_id: str, profile_path: str, persona_record_id
         profile_path = _ensure_profile_exists(speaker_id, profile_path)
         logger.info(f"[SCOUT] Profile resolved: {profile_path} (exists={Path(profile_path).exists()})")
 
-        # Check plan quota (weekly reset included) — skip if caller already checked
-        plan = _check_and_reset_plan(speaker_id)
-        if plan is None:
-            logger.info(f"[SCOUT] Skipping {speaker_id}: weekly quota exhausted or no plan")
-            if skip_quota_check:
-                logger.warning(f"[SCOUT] Caller said skip_quota_check but plan returned None — running anyway with defaults")
-                # Use defaults so the scout still runs when triggered manually
-                max_leads_per_run = Settings.MAX_LEADS_PER_RUN
-                scouts_used = 0
-                record = None
-            else:
+        record = None
+        scouts_used = 0
+        if max_leads_per_run is None:
+            # Called from cron — do the full quota check here
+            plan = _check_and_reset_plan(speaker_id)
+            if plan is None:
+                logger.info(f"[SCOUT] Skipping {speaker_id}: weekly quota exhausted or no plan")
                 return {'skipped': 'quota_exhausted'}
-        else:
             record, _, scouts_used, max_leads_per_run = plan
+        else:
+            logger.info(f"[SCOUT] Quota pre-checked by caller — max_leads_per_run={max_leads_per_run}")
 
         at = get_airtable()
         # Resolve which persona row to stamp scout_status on
@@ -644,7 +647,7 @@ def trigger_scout(
         plan_info = _check_and_reset_plan(speaker_id)
         if plan_info is None:
             raise HTTPException(status_code=429, detail="Scout quota exhausted for this billing period")
-        _, max_scout_runs, scouts_used, _ = plan_info
+        _, max_scout_runs, scouts_used, max_leads_per_run = plan_info
         remaining = max_scout_runs - scouts_used
         if remaining <= 0:
             raise HTTPException(
@@ -673,11 +676,11 @@ def trigger_scout(
                 logger.warning(f"[SCOUT] No persona found for {speaker_id}, using fallback profile path")
                 profile_path = f"config/speaker_profiles/{speaker_id}.json"
 
-        logger.info(f"[SCOUT] Manual trigger: speaker={speaker_id} persona={persona_id} profile={profile_path}")
+        logger.info(f"[SCOUT] Manual trigger: speaker={speaker_id} persona={persona_id} profile={profile_path} max_leads={max_leads_per_run}")
         thread = threading.Thread(
             target=_run_scout_for_speaker,
             args=(speaker_id, profile_path, persona_id or ''),
-            kwargs={'skip_quota_check': True},
+            kwargs={'max_leads_per_run': max_leads_per_run},
             daemon=True,
         )
         thread.start()
