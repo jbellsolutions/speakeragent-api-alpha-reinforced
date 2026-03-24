@@ -489,6 +489,7 @@ class SpeakerRegistration(BaseModel):
     full_name: str
     email: str
     password: Optional[str] = None
+    send_welcome_email: Optional[bool] = True
     tagline: Optional[str] = None
     bio: Optional[str] = None
     topics: Optional[List[SpeakerTopic]] = None
@@ -1154,12 +1155,13 @@ def register_speaker(body: SpeakerRegistration):
             daemon=True,
         ).start()
 
-    # Send welcome email with speaker_id and credentials (non-blocking)
-    threading.Thread(
-        target=_send_welcome_email,
-        args=(body.email, body.full_name, speaker_id, body.attachments),
-        daemon=True,
-    ).start()
+    # Send welcome email (non-blocking) — skip if caller handles it (e.g. frontend generates reset link)
+    if body.send_welcome_email is not False:
+        threading.Thread(
+            target=_send_welcome_email,
+            args=(body.email, body.full_name, speaker_id, body.attachments),
+            daemon=True,
+        ).start()
 
     # Create profile JSON and trigger first scout run (non-blocking)
     if persona_record:
