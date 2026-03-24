@@ -761,6 +761,8 @@ def run_podcast_scout(
             'Reach Estimate': score_result.get('reach_estimate', ''),
             'Data Source': podcast.get('source', ''),
         }
+        if persona_record_id:
+            podcast_payload['persona_id'] = persona_record_id
 
         # Add Listen Score as Audience Estimate if available
         listen_score = podcast.get('listen_score', 0)
