@@ -376,21 +376,23 @@ def _extract_contact_email(scraped: dict, url: str) -> str:
     if emails:
         return emails[0]
 
-    # Derive a best-guess contact from the domain
+    # Derive domain first — urlparse never throws but extract outside try just in case
+    domain = ''
     try:
         parsed = urlparse(url if url.startswith('http') else f'https://{url}')
         domain = parsed.netloc.replace('www.', '').strip()
-        if domain:
-            # For podcasts, 'guest@' is the most logical guess
-            event_type_hint = scraped.get('full_text', '').lower()
-            if any(kw in event_type_hint for kw in ['podcast', 'episode', 'host', 'guest']):
-                return f'guest@{domain}'
-            # For conferences, speakers@ or info@
-            if any(kw in event_type_hint for kw in ['conference', 'summit', 'symposium', 'call for speakers']):
-                return f'speakers@{domain}'
-            return f'info@{domain}'
     except Exception:
-        pass
+        # Last-resort raw split
+        parts = url.split('/')
+        domain = parts[2].replace('www.', '').strip() if len(parts) > 2 else ''
+
+    if domain:
+        event_type_hint = scraped.get('full_text', '').lower()
+        if any(kw in event_type_hint for kw in ['podcast', 'episode', 'host', 'guest']):
+            return f'guest@{domain}'
+        if any(kw in event_type_hint for kw in ['conference', 'summit', 'symposium', 'call for speakers']):
+            return f'speakers@{domain}'
+        return f'info@{domain}'
 
     return ''
 
