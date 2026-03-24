@@ -15,7 +15,6 @@ from datetime import date
 from pathlib import Path
 from typing import List, Optional
 
-import bcrypt
 import requests as http_requests
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
@@ -382,7 +381,6 @@ class SpeakerUpdate(BaseModel):
 class SpeakerRegistration(BaseModel):
     full_name: str
     email: str
-    password: Optional[str] = None
     tagline: Optional[str] = None
     bio: Optional[str] = None
     topics: Optional[List[SpeakerTopic]] = None
@@ -680,23 +678,14 @@ def get_personas_by_email(email: str, _: None = Depends(verify_api_key)):
 
 # ── Email ──────────────────────────────────────────────────
 
-def _send_welcome_email(emailTo: str, full_name: str, speaker_id: str, attachments: Optional[List[EmailAttachment]] = None, password: Optional[str] = None):
+def _send_welcome_email(emailTo: str, full_name: str, speaker_id: str, attachments: Optional[List[EmailAttachment]] = None):
     """Send a welcome email to a newly registered speaker."""
     frontend_url = os.getenv('FRONTEND_URL', 'https://frontend-production-4a8a.up.railway.app')
-
-    credentials_block = ''
-    if password:
-        credentials_block = f'''
-  <div style="background:#f0f4ff;border:1px solid #c7d7f8;border-radius:8px;padding:16px 20px;margin:0 0 24px 0;">
-    <p style="margin:0 0 8px 0;font-weight:bold;color:#1e40af;">Your Login Credentials</p>
-    <p style="margin:0 0 4px 0;">Email: <strong>{emailTo}</strong></p>
-    <p style="margin:0;">Password: <strong>{password}</strong></p>
-  </div>'''
 
     html_content = f'''
 <div style="font-family:Arial,sans-serif;font-size:15px;line-height:1.7;color:#1a1a1a;max-width:600px;">
   <h2 style="color:#1e40af;margin-bottom:8px;">Welcome to SpeakerAgent.AI, {full_name}!</h2>
-  <p style="margin:0 0 16px 0;">We're thrilled to have you on board. Your profile is all set up and our AI Scout is already being configured to find speaking engagements that match your expertise.</p>{credentials_block}
+  <p style="margin:0 0 16px 0;">We're thrilled to have you on board. Your profile is all set up and our AI Scout is already being configured to find speaking engagements that match your expertise.</p>
   <p style="margin:0 0 24px 0;">You'll start seeing curated leads in your dashboard soon — conferences, podcasts, and corporate events tailored specifically to your topics and industry.</p>
   <p style="margin:0 0 24px 0;">
     <a href="{frontend_url}" style="background:#1e40af;color:#fff;padding:12px 24px;border-radius:6px;text-decoration:none;font-weight:bold;">Go to Your Dashboard</a>
@@ -884,11 +873,6 @@ def register_speaker(body: SpeakerRegistration):
     short_uuid = uuid.uuid4().hex[:8]
     speaker_id = f"{name_slug}_{short_uuid}"
 
-    # Hash password if provided
-    password_hash = ''
-    if body.password:
-        password_hash = bcrypt.hashpw(body.password.encode('utf-8'), bcrypt.gensalt()).decode('utf-8')
-
     # Create Speakers row — identity + billing only
     speaker_fields = {
         'speaker_id': speaker_id,
@@ -899,7 +883,6 @@ def register_speaker(body: SpeakerRegistration):
         'scouts_reset_date': date.today().isoformat(),
         'status': 'active',
         'created_at': date.today().isoformat(),
-        'password_hash': password_hash,
     }
     record = at.create_speaker(speaker_fields)
     if not record:
@@ -942,7 +925,7 @@ def register_speaker(body: SpeakerRegistration):
     # Send welcome email with speaker_id (non-blocking)
     threading.Thread(
         target=_send_welcome_email,
-        args=(body.email, body.full_name, speaker_id, body.attachments, body.password),
+        args=(body.email, body.full_name, speaker_id, body.attachments),
         daemon=True,
     ).start()
 
@@ -1705,58 +1688,6 @@ def admin_login(body: AdminLogin):
     if body.password != admin_pw:
         raise HTTPException(status_code=401, detail="Invalid password")
     return {"status": "ok"}
-
-
-class SpeakerLogin(BaseModel):
-    email: str
-    password: str
-
-
-@app.post("/api/auth/login")
-def speaker_login(body: SpeakerLogin):
-    """Verify speaker email + password. Returns speaker_id on success."""
-    at = get_airtable()
-    records = at.list_speakers_by_email(body.email)
-    if not records:
-        raise HTTPException(status_code=401, detail="Invalid email or password")
-    record = records[0]
-    fields = record.get('fields', {})
-    stored_hash = fields.get('password_hash', '')
-    if not stored_hash:
-        raise HTTPException(status_code=401, detail="No password set for this account")
-    try:
-        match = bcrypt.checkpw(body.password.encode('utf-8'), stored_hash.encode('utf-8'))
-    except Exception:
-        raise HTTPException(status_code=500, detail="Password verification error")
-    if not match:
-        raise HTTPException(status_code=401, detail="Invalid email or password")
-    return {
-        "status": "ok",
-        "speaker_id": fields.get('speaker_id'),
-        "full_name": fields.get('full_name'),
-        "email": fields.get('email'),
-    }
-
-
-class PasswordResetRequest(BaseModel):
-    password: str
-
-
-@app.post("/api/speaker/{speaker_id}/reset-password")
-def reset_speaker_password(speaker_id: str, body: PasswordResetRequest, _: None = Depends(verify_api_key)):
-    """Reset a speaker's password. Used by admin reset and forgot-password flows."""
-    if not body.password or len(body.password) < 6:
-        raise HTTPException(status_code=400, detail="Password must be at least 6 characters")
-    at = get_airtable()
-    record = at.get_speaker(speaker_id)
-    if not record:
-        raise HTTPException(status_code=404, detail="Speaker not found")
-    record_id = record["id"]
-    password_hash = bcrypt.hashpw(body.password.encode('utf-8'), bcrypt.gensalt()).decode('utf-8')
-    result = at.update_speaker(record_id, {'password_hash': password_hash})
-    if not result:
-        raise HTTPException(status_code=500, detail="Failed to update password")
-    return {"status": "ok", "message": "Password updated successfully"}
 
 
 @app.get("/api/admin/overview")
