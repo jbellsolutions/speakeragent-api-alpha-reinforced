@@ -94,9 +94,6 @@ def run_scout(
         _log(f"  Q{i+1} [{t}]: {q}")
 
     # Step 2: Search for URLs, grouped by event type (first match wins per URL)
-    seed_path = str(Path(profile_path).parent.parent / 'seed_urls.json')
-    _log(f"[SCOUT] Seed URL path: {seed_path} (exists={Path(seed_path).exists()})")
-
     query_groups: dict[str, list[str]] = defaultdict(list)
     podcast_query_count = 0
     for query, event_type in typed_queries:
@@ -112,15 +109,11 @@ def run_scout(
     url_type_map: dict[str, str] = {}
     url_type_lock = threading.Lock()
 
-    search_args = []
-    first = True
-    for et, tq in query_groups.items():
-        search_args.append((et, tq, seed_path if first else ''))
-        first = False
+    search_args = [(et, tq) for et, tq in query_groups.items()]
 
     def _search_group(args: tuple) -> tuple[str, list[str]]:
-        et, tq, sp = args
-        return et, web_search(tq, results_per_query=20, delay=1.5, seed_urls_path=sp)
+        et, tq = args
+        return et, web_search(tq, results_per_query=20, delay=1.5)
 
     with ThreadPoolExecutor(max_workers=len(search_args) or 1) as search_ex:
         for et, urls in search_ex.map(_search_group, search_args):
