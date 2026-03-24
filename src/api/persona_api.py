@@ -337,20 +337,44 @@ def run_scout_for_persona(speaker_id: str, persona_id: str, _: None = Depends(ve
     logger.info(f"[SCOUT] Marked scout_status=Running for persona {persona_id}")
 
     def _run_apify_then_scout():
-        """Run Apify podcast scraper in a background thread."""
+        """Run conference web search scout + Apify podcast scraper in parallel."""
+        import threading as _threading
         try:
-            if profile:
-                from src.api.podcast_scraper import run_apify_podcast_scraper
-                logger.info(f"[SCOUT] Starting Apify podcast scraper for {speaker_id}")
-                run_apify_podcast_scraper(speaker_id, profile, persona_id)
-                logger.info(f"[SCOUT] Apify podcast scraper finished for {speaker_id}")
-            else:
-                logger.warning(f"[SCOUT] No profile available — skipping Apify")
+            def _run_conference_scout():
+                try:
+                    from src.api.dashboard_api import _run_scout_for_speaker
+                    logger.info(f"[SCOUT] Starting conference web search scout for {speaker_id}")
+                    _run_scout_for_speaker(
+                        speaker_id,
+                        profile_path,
+                        persona_id,
+                        max_leads_per_run=plan_info[3],
+                    )
+                    logger.info(f"[SCOUT] Conference scout finished for {speaker_id}")
+                except Exception as e:
+                    logger.error(f"[SCOUT] Conference scout failed for {speaker_id}: {e}", exc_info=True)
+
+            def _run_apify():
+                try:
+                    if profile:
+                        from src.api.podcast_scraper import run_apify_podcast_scraper
+                        logger.info(f"[SCOUT] Starting Apify podcast scraper for {speaker_id}")
+                        run_apify_podcast_scraper(speaker_id, profile, persona_id)
+                        logger.info(f"[SCOUT] Apify podcast scraper finished for {speaker_id}")
+                    else:
+                        logger.warning(f"[SCOUT] No profile available — skipping Apify")
+                except Exception as e:
+                    logger.error(f"[SCOUT] Apify scraper failed for {speaker_id}: {e}", exc_info=True)
+
+            conf_thread = _threading.Thread(target=_run_conference_scout, daemon=True)
+            apify_thread = _threading.Thread(target=_run_apify, daemon=True)
+            conf_thread.start()
+            apify_thread.start()
+            conf_thread.join()
+            apify_thread.join()
         finally:
             at.update_persona(record['id'], {'scout_status': 'Completed'})
             logger.info(f"[SCOUT] Marked scout_status=Completed for persona {persona_id}")
-
-        # Scout is disabled — Apify handles the full pipeline (scoring, pitch, contacts, leads)
 
     thread = threading.Thread(
         target=_run_apify_then_scout,
