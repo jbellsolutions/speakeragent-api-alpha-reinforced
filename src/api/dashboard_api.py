@@ -898,26 +898,23 @@ def update_podcast_status(podcast_id: str, body: StatusUpdate, _: None = Depends
 
 # ── Email ──────────────────────────────────────────────────
 
-def _send_welcome_email(emailTo: str, full_name: str, speaker_id: str, attachments: Optional[List[EmailAttachment]] = None, password: Optional[str] = None):
+def _send_welcome_email(emailTo: str, full_name: str, speaker_id: str, attachments: Optional[List[EmailAttachment]] = None):
     """Send a welcome email to a newly registered speaker."""
     frontend_url = os.getenv('FRONTEND_URL', 'https://frontend-production-4a8a.up.railway.app')
-
-    credentials_block = ''
-    if password:
-        credentials_block = f'''
-  <div style="background:#f0f4ff;border:1px solid #c7d7f8;border-radius:8px;padding:16px 20px;margin:0 0 24px 0;">
-    <p style="margin:0 0 8px 0;font-weight:bold;color:#1e40af;">Your Login Credentials</p>
-    <p style="margin:0 0 4px 0;">Email: <strong>{emailTo}</strong></p>
-    <p style="margin:0;">Password: <strong>{password}</strong></p>
-  </div>'''
+    forgot_password_url = f"{frontend_url}/forgot-password"
 
     html_content = f'''
 <div style="font-family:Arial,sans-serif;font-size:15px;line-height:1.7;color:#1a1a1a;max-width:600px;">
   <h2 style="color:#1e40af;margin-bottom:8px;">Welcome to SpeakerAgent.AI, {full_name}!</h2>
-  <p style="margin:0 0 16px 0;">We're thrilled to have you on board. Your profile is all set up and our AI Scout is already being configured to find speaking engagements that match your expertise.</p>{credentials_block}
+  <p style="margin:0 0 16px 0;">We're thrilled to have you on board. Your profile is all set up and our AI Scout is already being configured to find speaking engagements that match your expertise.</p>
+  <div style="background:#f0f4ff;border:1px solid #c7d7f8;border-radius:8px;padding:16px 20px;margin:0 0 24px 0;">
+    <p style="margin:0 0 8px 0;font-weight:bold;color:#1e40af;">Getting Started</p>
+    <p style="margin:0 0 4px 0;">Your login email is: <strong>{emailTo}</strong></p>
+    <p style="margin:0;">To set up your password and access your dashboard, <a href="{forgot_password_url}" style="color:#1e40af;font-weight:bold;">click here to create your password</a>.</p>
+  </div>
   <p style="margin:0 0 24px 0;">You'll start seeing curated leads in your dashboard soon — conferences, podcasts, and corporate events tailored specifically to your topics and industry.</p>
   <p style="margin:0 0 24px 0;">
-    <a href="{frontend_url}" style="background:#1e40af;color:#fff;padding:12px 24px;border-radius:6px;text-decoration:none;font-weight:bold;">Go to Your Dashboard</a>
+    <a href="{forgot_password_url}" style="background:#1e40af;color:#fff;padding:12px 24px;border-radius:6px;text-decoration:none;font-weight:bold;">Set Up Your Password</a>
   </p>
   <p style="margin:0 0 4px 0;">Warm regards,</p>
   <p style="margin:0;font-weight:bold;">The SpeakerAgent.AI Team</p>
@@ -1160,7 +1157,7 @@ def register_speaker(body: SpeakerRegistration):
     # Send welcome email with speaker_id and credentials (non-blocking)
     threading.Thread(
         target=_send_welcome_email,
-        args=(body.email, body.full_name, speaker_id, body.attachments, body.password),
+        args=(body.email, body.full_name, speaker_id, body.attachments),
         daemon=True,
     ).start()
 
