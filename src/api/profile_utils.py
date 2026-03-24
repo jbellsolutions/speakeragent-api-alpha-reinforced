@@ -184,7 +184,7 @@ def create_profile_and_run_scout(
 
         import threading as _threading
 
-        # Run conference scout and Apify podcast scraper in parallel for speed
+        # Run conference scout, podcast scout, and Apify scraper in parallel for speed
         def _run_conference_scout():
             try:
                 from src.agent.scout import run_scout
@@ -198,6 +198,19 @@ def create_profile_and_run_scout(
             except Exception as _e:
                 logger.error(f'[PROFILE] Conference scout failed for {speaker_id}: {_e}', exc_info=True)
 
+        def _run_podcast_scout():
+            try:
+                from src.api.dashboard_api import _run_podcast_scout_for_speaker
+                logger.info(f'[PROFILE] Starting podcast scout (PodcastIndex/iTunes/ListenNotes) for {speaker_id}')
+                summary = _run_podcast_scout_for_speaker(speaker_id, profile_path, persona_record_id)
+                logger.info(
+                    f'[PROFILE] Podcast scout finished for {speaker_id}: '
+                    f"found={summary.get('total_found', 0)} "
+                    f"pushed={summary.get('pushed', 0)}"
+                )
+            except Exception as _e:
+                logger.error(f'[PROFILE] Podcast scout failed for {speaker_id}: {_e}', exc_info=True)
+
         def _run_podcast_scraper():
             try:
                 from src.api.podcast_scraper import run_apify_podcast_scraper
@@ -208,13 +221,16 @@ def create_profile_and_run_scout(
                 logger.error(f'[PROFILE] Apify podcast scraper failed for {speaker_id}: {_e}', exc_info=True)
 
         conf_thread = _threading.Thread(target=_run_conference_scout, daemon=True)
+        podcast_thread = _threading.Thread(target=_run_podcast_scout, daemon=True)
         pod_thread = _threading.Thread(target=_run_podcast_scraper, daemon=True)
         conf_thread.start()
+        podcast_thread.start()
         pod_thread.start()
-        # Wait for both so the caller (daemon thread) knows when work is done
+        # Wait for all three so the caller (daemon thread) knows when work is done
         conf_thread.join()
+        podcast_thread.join()
         pod_thread.join()
-        logger.info(f'[PROFILE] Both scouts completed for {speaker_id}')
+        logger.info(f'[PROFILE] All scouts completed for {speaker_id}')
 
     except Exception as e:
         logger.error(f'[PROFILE] Failed for {speaker_id}: {e}', exc_info=True)
