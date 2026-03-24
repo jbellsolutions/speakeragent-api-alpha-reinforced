@@ -282,7 +282,7 @@ def _run_scout_for_speaker(
         return {'error': str(e)}
 
 
-def _run_podcast_scout_for_speaker(speaker_id: str, profile_path: str):
+def _run_podcast_scout_for_speaker(speaker_id: str, profile_path: str, persona_record_id: str = ''):
     """Run podcast scout pipeline (PodcastIndex/iTunes/ListenNotes) for a single speaker."""
     try:
         from src.agent.podcast_scout import run_podcast_scout
@@ -291,6 +291,7 @@ def _run_podcast_scout_for_speaker(speaker_id: str, profile_path: str):
         summary = run_podcast_scout(
             profile_path=profile_path,
             speaker_id=speaker_id,
+            persona_record_id=persona_record_id,
         )
         logger.info(
             f"[PODCAST] Complete for {speaker_id}: "
@@ -350,7 +351,7 @@ def _run_daily_scout():
             _run_scout_for_speaker(sid, profile_path, persona_record_id)
 
             if settings.ENABLE_PODCAST_SCOUT:
-                _run_podcast_scout_for_speaker(sid, profile_path)
+                _run_podcast_scout_for_speaker(sid, profile_path, persona_record_id)
 
     except Exception as e:
         logger.error(f"[CRON] Daily scout failed: {e}", exc_info=True)

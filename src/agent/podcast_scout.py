@@ -572,6 +572,7 @@ def run_podcast_scout(
     speaker_id: str = '',
     max_leads: Optional[int] = None,
     dry_run: bool = False,
+    persona_record_id: str = '',
 ) -> dict:
     """Run the full podcast scouting pipeline.
 
@@ -595,6 +596,7 @@ def run_podcast_scout(
         leads_table=settings.LEADS_TABLE,
         speakers_table=settings.SPEAKERS_TABLE,
         podcasts_table=settings.PODCASTS_TABLE,
+        persona_table=settings.PERSONA_TABLE,
     )
 
     if not dry_run:

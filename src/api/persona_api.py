@@ -337,7 +337,7 @@ def run_scout_for_persona(speaker_id: str, persona_id: str, _: None = Depends(ve
     logger.info(f"[SCOUT] Marked scout_status=Running for persona {persona_id}")
 
     def _run_apify_then_scout():
-        """Run conference web search scout + Apify podcast scraper in parallel."""
+        """Run conference web search scout + podcast scout + Apify scraper in parallel."""
         import threading as _threading
         try:
             def _run_conference_scout():
@@ -354,6 +354,19 @@ def run_scout_for_persona(speaker_id: str, persona_id: str, _: None = Depends(ve
                 except Exception as e:
                     logger.error(f"[SCOUT] Conference scout failed for {speaker_id}: {e}", exc_info=True)
 
+            def _run_podcast_scout():
+                try:
+                    from src.api.dashboard_api import _run_podcast_scout_for_speaker
+                    logger.info(f"[SCOUT] Starting podcast scout (PodcastIndex/iTunes/ListenNotes) for {speaker_id}")
+                    summary = _run_podcast_scout_for_speaker(speaker_id, profile_path, persona_id)
+                    logger.info(
+                        f"[SCOUT] Podcast scout finished for {speaker_id}: "
+                        f"found={summary.get('total_found', 0)} "
+                        f"pushed={summary.get('pushed', 0)}"
+                    )
+                except Exception as e:
+                    logger.error(f"[SCOUT] Podcast scout failed for {speaker_id}: {e}", exc_info=True)
+
             def _run_apify():
                 try:
                     if profile:
@@ -367,10 +380,13 @@ def run_scout_for_persona(speaker_id: str, persona_id: str, _: None = Depends(ve
                     logger.error(f"[SCOUT] Apify scraper failed for {speaker_id}: {e}", exc_info=True)
 
             conf_thread = _threading.Thread(target=_run_conference_scout, daemon=True)
+            podcast_thread = _threading.Thread(target=_run_podcast_scout, daemon=True)
             apify_thread = _threading.Thread(target=_run_apify, daemon=True)
             conf_thread.start()
+            podcast_thread.start()
             apify_thread.start()
             conf_thread.join()
+            podcast_thread.join()
             apify_thread.join()
         finally:
             at.update_persona(record['id'], {'scout_status': 'Completed'})
