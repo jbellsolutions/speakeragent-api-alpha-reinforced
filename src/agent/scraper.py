@@ -704,9 +704,9 @@ def _serper_search(queries: list[str],
     if not serper_key:
         return []
 
-    # Filter to pages published in the last 12 months — conferences announce months in advance
-    year_ago = _dt.date.today() - _dt.timedelta(days=365)
-    tbs_filter = f'cdr:1,cd_min:{year_ago.month}/{year_ago.day}/{year_ago.year}'
+    # Filter to pages published in the last 60 days
+    sixty_ago = _dt.date.today() - _dt.timedelta(days=60)
+    tbs_filter = f'cdr:1,cd_min:{sixty_ago.month}/{sixty_ago.day}/{sixty_ago.year}'
 
     urls = []
     seen = set()
