@@ -156,6 +156,49 @@ def _check_and_reset_plan(speaker_id: str) -> Optional[tuple]:
         return None
 
 
+def _rebuild_profile_from_airtable(speaker_id: str, profile_path: str, persona_record_id: str = '') -> str:
+    """Always rebuild the profile from Airtable + Claude cleaning, then save to disk.
+
+    This mirrors the registration flow exactly so manual reruns get the same
+    rich profile (topics, keywords, bio phrases, Claude-normalised fields) that
+    the initial scout used — regardless of whether the file still exists on the
+    ephemeral Railway filesystem.
+
+    Returns the (possibly updated) profile_path.
+    """
+    from src.api.profile_utils import build_profile_from_fields, save_profile
+    try:
+        at = get_airtable()
+        speaker = at.get_speaker(speaker_id)
+        # Prefer the specific persona; fall back to first persona for the speaker
+        if persona_record_id:
+            persona = at.get_persona_by_id(persona_record_id)
+        else:
+            persona = at.get_persona(speaker_id)
+
+        if not speaker and not persona:
+            logger.warning(f"[SCOUT] No Airtable data for {speaker_id} — using existing profile file if present")
+            return profile_path
+
+        fields = {
+            **(speaker.get('fields', {}) if speaker else {}),
+            **(persona.get('fields', {}) if persona else {}),
+        }
+        profile = build_profile_from_fields(fields)
+        logger.info(f"[SCOUT] Built profile from Airtable for {speaker_id} | topics={len(profile.get('topics', []))} industries={len(profile.get('target_industries', []))}")
+
+        # Apply the same Claude AI cleaning that registration uses
+        profile = _clean_profile_with_ai(profile)
+        logger.info(f"[SCOUT] Claude-cleaned profile for {speaker_id}")
+
+        profile_path = save_profile(speaker_id, profile, persona_record_id)
+        logger.info(f"[SCOUT] Profile saved → {profile_path}")
+    except Exception as e:
+        logger.error(f"[SCOUT] Profile rebuild failed for {speaker_id}: {e}", exc_info=True)
+        # Fall back to whatever file is on disk (may not exist on Railway after redeploy)
+    return profile_path
+
+
 def _run_scout_for_speaker(
     speaker_id: str,
     profile_path: str,
@@ -172,9 +215,11 @@ def _run_scout_for_speaker(
     try:
         logger.info(f"[SCOUT] Thread started for {speaker_id} | profile={profile_path} | persona={persona_record_id}")
         from src.agent.scout import run_scout
-        # Ensure profile exists (rebuild from Airtable if container was redeployed)
-        profile_path = _ensure_profile_exists(speaker_id, profile_path)
-        logger.info(f"[SCOUT] Profile resolved: {profile_path} (exists={Path(profile_path).exists()})")
+        # Always rebuild profile from Airtable + Claude cleaning so the scout
+        # gets a rich, up-to-date profile even after a Railway redeploy wipes
+        # the ephemeral filesystem.
+        profile_path = _rebuild_profile_from_airtable(speaker_id, profile_path, persona_record_id)
+        logger.info(f"[SCOUT] Profile ready: {profile_path} (exists={Path(profile_path).exists()})")
 
         record = None
         scouts_used = 0
