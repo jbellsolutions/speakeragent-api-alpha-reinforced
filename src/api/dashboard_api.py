@@ -17,6 +17,7 @@ from datetime import date
 from pathlib import Path
 from typing import List, Optional
 
+import bcrypt
 import requests as http_requests
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
@@ -1965,6 +1966,27 @@ def speaker_login(body: SpeakerLogin):
         "full_name": fields.get('full_name'),
         "email": fields.get('email'),
     }
+
+
+class PasswordResetRequest(BaseModel):
+    password: str
+
+
+@app.post("/api/speaker/{speaker_id}/reset-password")
+def reset_speaker_password(speaker_id: str, body: PasswordResetRequest, _: None = Depends(verify_api_key)):
+    """Reset a speaker's password. Used by admin reset and forgot-password flows."""
+    if not body.password or len(body.password) < 6:
+        raise HTTPException(status_code=400, detail="Password must be at least 6 characters")
+    at = get_airtable()
+    record = at.get_speaker(speaker_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="Speaker not found")
+    record_id = record["id"]
+    password_hash = bcrypt.hashpw(body.password.encode('utf-8'), bcrypt.gensalt()).decode('utf-8')
+    result = at.update_speaker(record_id, {'password_hash': password_hash})
+    if not result:
+        raise HTTPException(status_code=500, detail="Failed to update password")
+    return {"status": "ok", "message": "Password updated successfully"}
 
 
 @app.get("/api/admin/overview")
