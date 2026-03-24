@@ -422,10 +422,11 @@ def web_search(queries: list[str],
         search_results += _tavily_search(queries, results_per_query, delay)
         backends_used.append('Tavily')
     if serp_key:
-        logger.info("[SEARCH] Backend: SerpAPI (organic + news + events)")
+        logger.info("[SEARCH] Backend: SerpAPI (organic + news + events + jobs)")
         search_results += _serpapi_search(queries, results_per_query, delay)
         search_results += _serpapi_news_search(queries, min(results_per_query, 5), delay)
         search_results += _serpapi_events_search(queries, delay)
+        search_results += _serpapi_jobs_search(queries, delay)
         backends_used.append('SerpAPI')
     if serper_key:
         logger.info("[SEARCH] Backend: Serper (organic + news)")
@@ -703,9 +704,9 @@ def _serper_search(queries: list[str],
     if not serper_key:
         return []
 
-    # Filter to pages published in the last 2 months — catches recently announced future events
-    months_ago = _dt.date.today() - _dt.timedelta(days=60)
-    tbs_filter = f'cdr:1,cd_min:{months_ago.month}/{months_ago.day}/{months_ago.year}'
+    # Filter to pages published in the last 12 months — conferences announce months in advance
+    year_ago = _dt.date.today() - _dt.timedelta(days=365)
+    tbs_filter = f'cdr:1,cd_min:{year_ago.month}/{year_ago.day}/{year_ago.year}'
 
     urls = []
     seen = set()
@@ -715,7 +716,7 @@ def _serper_search(queries: list[str],
             resp = requests.post(
                 'https://google.serper.dev/search',
                 headers={'X-API-KEY': serper_key, 'Content-Type': 'application/json'},
-                json={'q': query, 'num': results_per_query, 'hl': 'en', 'gl': 'us', 'tbs': tbs_filter, 'sort': 'date'},
+                json={'q': query, 'num': results_per_query, 'hl': 'en', 'gl': 'us', 'tbs': tbs_filter},
                 timeout=10,
             )
             if resp.status_code != 200:
