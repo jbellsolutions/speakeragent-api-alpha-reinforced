@@ -870,6 +870,9 @@ def _run_regenerate_pitches(speaker_id: str, profile_path: str, triage_filter: O
                 'location': fields.get('Event Location', ''),
                 'event_date_raw': '',
             }
+        elif not scraped.get('title'):
+            # Scrape succeeded but returned empty title — use the stored name
+            scraped['title'] = conf_name
 
         try:
             pitch_result = generate_hook(

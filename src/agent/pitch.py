@@ -25,7 +25,7 @@ def generate_hook(
         cta (str): Call to action
         suggested_talk (str): The matched topic title
     """
-    conf_name = scraped.get('title', 'the conference')
+    conf_name = scraped.get('title') or 'the conference'
     conf_desc = scraped.get('description', '')[:300]
     contact_name = (
         scraped.get('contact_name', '') or scraped.get('host_name', '')
