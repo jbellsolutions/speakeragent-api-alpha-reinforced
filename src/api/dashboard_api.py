@@ -538,10 +538,11 @@ def send_email(body: SendEmailRequest, _: None = Depends(verify_api_key)):
     sender_name = body.from_name or os.getenv('EMAIL_FROM_NAME', 'SpeakerAgent.ai')
     logger.info(f"Preparing to send email from {email_from} to {body.to}")
 
-    # Build content array — always include HTML, append plain-text if provided
-    content_parts = [{'type': body.content_type, 'value': body.content}]
+    # Build content array — SendGrid requires text/plain before text/html
+    content_parts = []
     if body.text:
         content_parts.append({'type': 'text/plain', 'value': body.text})
+    content_parts.append({'type': body.content_type, 'value': body.content})
 
     payload = {
         'personalizations': [{'to': [{'email': addr} for addr in body.to]}],
