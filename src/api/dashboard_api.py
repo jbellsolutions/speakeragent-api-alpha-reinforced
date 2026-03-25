@@ -518,10 +518,12 @@ def health_check():
 
 class SendEmailRequest(BaseModel):
     emailFrom: Optional[str] = None
+    from_name: Optional[str] = None       # sender display name, e.g. "SpeakerAgent.ai"
     to: List[str]
     subject: str
     content: str
     content_type: Optional[str] = "text/html"
+    text: Optional[str] = None            # plain-text fallback for spam filter compliance
     attachments: Optional[List[EmailAttachment]] = None
 
 
@@ -533,14 +535,19 @@ def send_email(body: SendEmailRequest, _: None = Depends(verify_api_key)):
         raise HTTPException(status_code=503, detail="SENDGRID_API_KEY not configured")
 
     email_from = os.getenv('EMAIL_FROM', 'tony@speakeragent.ai')
-    # email_from = body.emailFrom if body.emailFrom else default_from
-    # email_from =  default_from
+    sender_name = body.from_name or os.getenv('EMAIL_FROM_NAME', 'SpeakerAgent.ai')
     logger.info(f"Preparing to send email from {email_from} to {body.to}")
+
+    # Build content array — always include HTML, append plain-text if provided
+    content_parts = [{'type': body.content_type, 'value': body.content}]
+    if body.text:
+        content_parts.append({'type': 'text/plain', 'value': body.text})
+
     payload = {
         'personalizations': [{'to': [{'email': addr} for addr in body.to]}],
-        'from': {'email': email_from},
+        'from': {'email': email_from, 'name': sender_name},
         'subject': body.subject,
-        'content': [{'type': body.content_type, 'value': body.content}],
+        'content': content_parts,
     }
 
     if body.attachments:
