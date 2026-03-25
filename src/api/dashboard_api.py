@@ -782,6 +782,137 @@ def trigger_scout(
         return {"status": "started", "message": "Scout running for all active speakers"}
 
 
+@app.post("/api/speaker/{speaker_id}/regenerate-pitches")
+def regenerate_pitches(
+    speaker_id: str,
+    triage: Optional[str] = Query(None, description="Filter by triage: GREEN, YELLOW, RED. Omit for all."),
+    _: None = Depends(verify_api_key),
+):
+    """Regenerate The Hook, Email Subject, and Email Draft for all existing leads
+    belonging to a speaker. Runs in background — returns immediately.
+
+    Optionally filter by triage (GREEN/YELLOW/RED). Skips RED leads by default
+    unless explicitly requested.
+    """
+    at = get_airtable()
+
+    persona = at.get_persona(speaker_id)
+    if not persona:
+        raise HTTPException(status_code=404, detail="Speaker not found")
+    persona_id = persona['id']
+    profile_path = f"config/speaker_profiles/{speaker_id}_{persona_id}.json"
+
+    thread = threading.Thread(
+        target=_run_regenerate_pitches,
+        args=(speaker_id, profile_path, triage),
+        daemon=True,
+    )
+    thread.start()
+    return {
+        "status": "started",
+        "speaker_id": speaker_id,
+        "triage_filter": triage or "all",
+        "message": "Pitch regeneration running in background.",
+    }
+
+
+def _run_regenerate_pitches(speaker_id: str, profile_path: str, triage_filter: Optional[str]):
+    """Background worker: re-generate hooks + emails for all leads of a speaker."""
+    from src.agent.pitch import generate_hook
+    from src.agent.email_writer import generate_outreach_email
+    from src.agent.scout import load_profile, _guess_audience_label
+    from src.agent.scraper import scrape_page
+
+    settings = Settings()
+    at = get_airtable()
+
+    try:
+        profile = load_profile(profile_path)
+    except Exception as e:
+        logger.error(f"[REGEN] Could not load profile {profile_path}: {e}")
+        return
+
+    leads = at.get_leads(speaker_id=speaker_id, triage=triage_filter or '')
+    logger.info(f"[REGEN] {len(leads)} leads to regenerate for speaker={speaker_id}")
+
+    updated = 0
+    skipped = 0
+
+    for record in leads:
+        record_id = record['id']
+        fields = record.get('fields', {})
+        conf_name = fields.get('Conference Name', '')
+        url = fields.get('Conference URL', '')
+        best_topic = fields.get('Suggested Talk', '')
+        lead_triage = fields.get('Lead Triage', '')
+
+        if not triage_filter and lead_triage == 'RED':
+            skipped += 1
+            continue
+
+        if not conf_name:
+            skipped += 1
+            continue
+
+        scraped = None
+        if url:
+            try:
+                scraped = scrape_page(url)
+            except Exception:
+                pass
+
+        if not scraped:
+            scraped = {
+                'title': conf_name,
+                'description': '',
+                'full_text': '',
+                'location': fields.get('Event Location', ''),
+                'event_date_raw': '',
+            }
+
+        try:
+            pitch_result = generate_hook(
+                profile=profile,
+                scraped=scraped,
+                best_topic=best_topic,
+                api_key=settings.CLAUDE_API_KEY,
+                model=settings.CLAUDE_MODEL,
+            )
+            hook = pitch_result.get('hook', '')
+            cta = pitch_result.get('cta', '')
+
+            email_result = generate_outreach_email(
+                profile=profile,
+                lead={
+                    'conference_name': conf_name,
+                    'event_type': fields.get('Type', 'Conference'),
+                    'description': scraped.get('description', ''),
+                    'audience': _guess_audience_label(scraped),
+                    'location': scraped.get('location', fields.get('Event Location', '')),
+                    'event_date': scraped.get('event_date_raw', ''),
+                    'url': url,
+                    'best_topic': best_topic,
+                },
+                api_key=settings.CLAUDE_API_KEY,
+                model=settings.CLAUDE_MODEL,
+            )
+
+            at.update_lead(record_id, {
+                'The Hook': hook,
+                'CTA': cta,
+                'Email Subject': email_result.get('email_subject', ''),
+                'Email Draft': email_result.get('email_body', ''),
+            })
+            updated += 1
+            logger.info(f"[REGEN] Updated lead '{conf_name}' ({record_id})")
+
+        except Exception as e:
+            logger.error(f"[REGEN] Failed for lead '{conf_name}' ({record_id}): {e}")
+            skipped += 1
+
+    logger.info(f"[REGEN] Done — {updated} updated, {skipped} skipped for speaker={speaker_id}")
+
+
 @app.get("/api/scout/status/{speaker_id}")
 def get_scout_status(speaker_id: str, _: None = Depends(verify_api_key)):
     """Return the current scout_status for a speaker (from Speaker_Persona)."""
