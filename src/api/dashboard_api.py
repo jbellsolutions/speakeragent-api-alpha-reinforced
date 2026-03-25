@@ -827,6 +827,7 @@ def _run_regenerate_pitches(speaker_id: str, profile_path: str, triage_filter: O
     at = get_airtable()
 
     try:
+        profile_path = _rebuild_profile_from_airtable(speaker_id, profile_path)
         profile = load_profile(profile_path)
     except Exception as e:
         logger.error(f"[REGEN] Could not load profile {profile_path}: {e}")
