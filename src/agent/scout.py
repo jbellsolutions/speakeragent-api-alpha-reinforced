@@ -15,6 +15,7 @@ from typing import Optional
 from config.settings import Settings
 from src.agent.scraper import generate_search_queries, web_search, scrape_page
 from src.agent.scoring import score_lead_with_claude, classify_triage
+from src.agent.context_enricher import enrich_profile_context
 from src.agent.pitch import generate_hook
 from src.agent.email_writer import generate_outreach_email
 from src.agent.verifier import verify_lead
@@ -58,6 +59,10 @@ def run_scout(
     # Setup
     settings = Settings()
     profile = load_profile(profile_path)
+
+    # Enrich profile with deep context insights before query generation
+    profile = enrich_profile_context(profile)
+
     if max_leads is None:
         max_leads = settings.MAX_LEADS_PER_RUN
 
