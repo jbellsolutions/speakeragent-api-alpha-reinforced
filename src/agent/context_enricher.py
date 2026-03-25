@@ -6,6 +6,7 @@ query generation, giving Scout richer angles to search against.
 
 import json
 import logging
+import os
 
 import anthropic
 
@@ -23,9 +24,10 @@ Focus on: past careers, military/government service, geographic ties, life trans
 
 Return a JSON array of objects, each with:
 - "signal": short description of the insight (e.g. "Served in US Navy for 10 years")
-- "search_angle": how this could generate podcast/conference leads (e.g. "military leadership podcasts, veterans in business conferences, defense industry events")
+- "search_queries": list of 2-5 concise search phrases (e.g. ["navy veteran leadership podcast", "military veterans business conference", "veterans in business speaker"])
 - "source": where you found it ("bio", "linkedin", "credentials", "topics", "notes")
 
+Each search_query should be 2-5 words, suitable as a direct web search string. Include a mix of podcast and conference queries.
 Only return the JSON array, no other text. If no non-obvious insights found, return []."""
 
 
@@ -47,9 +49,11 @@ def enrich_profile_context(profile: dict) -> dict:
             logger.warning("[ENRICHER] No profile context to enrich — skipping")
             return profile
 
+        from config.settings import Settings
+        model = Settings().CLAUDE_MODEL
         client = anthropic.Anthropic(api_key=api_key)
         response = client.messages.create(
-            model='claude-sonnet-4-20250514',
+            model=model,
             max_tokens=1000,
             messages=[{'role': 'user', 'content': _PROMPT_TEMPLATE.format(context_text=context_text)}]
         )
@@ -132,7 +136,6 @@ def _build_context_text(profile: dict) -> str:
 
 def _get_api_key() -> str:
     """Retrieve the Anthropic API key from environment or settings."""
-    import os
     api_key = os.getenv('CLAUDE_API_KEY', '') or os.getenv('ANTHROPIC_API_KEY', '')
     if api_key:
         return api_key

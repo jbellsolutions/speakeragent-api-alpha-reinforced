@@ -375,10 +375,10 @@ def generate_search_queries(profile: dict) -> list[tuple[str, str]]:
 
     # 10. Additional queries from deep context insights
     for insight in profile.get('context_insights', []):
-        search_angle = insight.get('search_angle', '')
-        if search_angle:
-            for event_type in ['Conference', 'Podcast']:
-                queries.append((f"{search_angle} {event_type}", event_type))
+        for q in insight.get('search_queries', []):
+            if q:
+                event_type = 'Podcast' if 'podcast' in q.lower() else 'Conference'
+                queries.append((q, event_type))
 
     # Deduplicate by query string, preserving order (first type wins)
     seen: set = set()
