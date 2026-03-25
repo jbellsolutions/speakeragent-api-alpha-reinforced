@@ -27,23 +27,28 @@ def generate_hook(
     """
     conf_name = scraped.get('title', 'the conference')
     conf_desc = scraped.get('description', '')[:300]
+    contact_name = (
+        scraped.get('contact_name', '') or scraped.get('host_name', '')
+    ).strip()
+    recipient = contact_name if contact_name else f"the person behind {conf_name}"
 
-    prompt = f"""Generate a concise, personalized pitch (50-80 words) for a speaker pitching to a conference.
+    prompt = f"""You are {profile.get('full_name')}, {profile.get('credentials')}, {profile.get('years_experience')} years of experience, author of "{profile.get('book_title')}".
 
-SPEAKER: {profile.get('full_name')}, {profile.get('credentials')}, {profile.get('years_experience')} years experience, author of "{profile.get('book_title')}"
-CONFERENCE: {conf_name}
-THEME: {conf_desc}
-AUDIENCE: {_guess_audience(scraped)}
-MATCHED TOPIC: {best_topic}
+You are writing a short personal note — 2-3 sentences, 50-80 words — to {recipient} at {conf_name}. This is not a pitch deck opener. It is the first thing a real person reads from you.
 
-REQUIREMENTS:
-1. Reference the SPECIFIC conference by name
-2. Mention a SPECIFIC audience pain point this conference addresses
-3. Pick the ONE credential most relevant to THIS event
-4. Show how the matched topic applies to THIS conference's theme
-5. 2-3 sentences, 50-80 words, professional tone
-6. Do NOT use generic phrases like "I'm excited to" or "I'd love to"
-7. End with something that creates curiosity
+ABOUT THE EVENT:
+{conf_desc}
+Audience: {_guess_audience(scraped)}
+Your matched topic: {best_topic}
+
+WRITE IN FIRST PERSON — "I", "my", "me". You are {profile.get('full_name')}, speaking directly to {recipient}.
+
+RULES:
+1. Open with something genuine — connect to their world, their audience, or what makes {conf_name} worth showing up for
+2. Bridge naturally to your work and why it fits THIS room
+3. Casual-business tone — warm and direct, not formal, not salesy
+4. Do NOT use "I'm excited to", "I'd love to", "I'm reaching out", or any corporate filler
+5. End with one light, curiosity-opening sentence — not a hard CTA
 
 Return ONLY the hook text, nothing else."""
 
@@ -88,24 +93,25 @@ def _guess_audience(scraped: dict) -> str:
 
 
 def _fallback_hook(profile: dict, scraped: dict, best_topic: str) -> str:
-    """Generate a basic hook without Claude as fallback."""
-    name = profile.get('full_name', 'The speaker')
-    cred = profile.get('credentials', '')
+    """Generate a basic first-person hook without Claude as fallback."""
+    years = profile.get('years_experience', 'many')
     conf = scraped.get('title', 'your conference')
+    topic = best_topic.split(':')[0].strip()
+    contact_name = (
+        scraped.get('contact_name', '') or scraped.get('host_name', '')
+    ).strip()
+    greeting = f"Hey {contact_name.split()[0]}" if contact_name else f"What you're building with {conf}"
     return (
-        f"With {profile.get('years_experience', 'decades of')} years on the "
-        f"front lines of emergency medicine, {name} ({cred}) brings a unique "
-        f"perspective on {best_topic.split(':')[0].strip()} — one forged in "
-        f"the high-stakes world of the ER and directly applicable to the "
-        f"challenges your {conf} attendees face daily."
+        f"{greeting} — after {years} years doing this work I've gotten pretty good at "
+        f"knowing when a room is right for what I have to say. {conf} feels like that room. "
+        f"The conversation around {topic} is one I've been living inside, and I think "
+        f"your audience would leave with something they can actually use."
     )
 
 
 def _generate_cta(profile: dict, conf_name: str, topic: str) -> str:
-    """Generate a call to action."""
-    name = profile.get('full_name', 'the speaker')
+    """Generate a soft, first-person call to action."""
     return (
-        f"I'd welcome a 15-minute call to discuss how {name}'s "
-        f'"{topic}" presentation can deliver actionable takeaways '
-        f"for {conf_name} attendees. Would next week work for a brief chat?"
+        f"Happy to share more if it makes sense — even a quick yes or no helps me "
+        f"know if {conf_name} is the right fit."
     )
