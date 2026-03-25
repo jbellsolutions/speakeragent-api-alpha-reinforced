@@ -1,14 +1,24 @@
 """Three-agent email copy architecture for personalized outreach.
 
 Agent 1 (Empathetic Writer): Writes a first-person email from the speaker's desk,
-    drawing on their bio, credentials, years of experience, and deep knowledge of
-    the destination (conference/podcast).
+    addressed to the specific person (host, booker, producer) at the destination.
+    Leads with a human connection to that individual — their work, their show's
+    philosophy, something real about them — then bridges to why the speaker belongs
+    in front of their audience. Casual-business tone. CTA is soft and last.
 
 Agent 2 (Authenticity Checker): Devil's advocate — checks whether the email is
-    human, personal, vulnerable, and real. If it fails, triggers a revision.
+    human, personal, vulnerable, and real. Specifically checks person-to-person
+    connection quality. If it fails, triggers a revision.
 
 Agent 3 (Editorial Checker): Final editorial pass — checks conversion potential,
     subject line strength, clarity of ask, and makes surgical edits if needed.
+
+Lead dict supports these contact-person fields (populated by enrichment pipeline):
+    contact_name     — full name of the person being addressed
+    contact_title    — their role/title (e.g. "host", "executive producer")
+    contact_linkedin — their LinkedIn profile URL
+    contact_bio      — 1-3 sentence snippet about them (from LinkedIn/web)
+    host_name        — fallback if contact_name not set (podcasts)
 """
 
 import logging
@@ -80,40 +90,75 @@ def generate_outreach_email(
 # ── Agent 1: Empathetic Writer ─────────────────────────────────────────────
 
 def _write_email(client, model: str, profile: dict, lead: dict) -> tuple:
-    """Agent 1: Write a first-person email from the speaker's perspective."""
+    """Agent 1: Write a first-person email from the speaker to the contact person."""
     speaker_ctx = _build_speaker_context(profile)
     lead_ctx = _build_lead_context(lead)
+    person_ctx = _build_person_context(lead)
     speaker_name = profile.get('full_name', 'the speaker')
     lead_name = lead.get('conference_name', lead.get('title', 'your event'))
     years = profile.get('years_experience', 'many')
 
-    prompt = f"""You are {speaker_name}. You are sitting at your desk writing a personal outreach email to {lead_name}.
+    contact_name = (
+        lead.get('contact_name', '')
+        or lead.get('host_name', '')
+    ).strip()
+    has_person_info = bool(
+        contact_name
+        or lead.get('contact_bio', '')
+        or lead.get('contact_linkedin', '')
+    )
 
-You have {years} years of experience in your field. You have seen things, lived through things, and have hard-won wisdom you are eager to share with the right audience. You are not just a speaker — you are a practitioner, an author, a human being who has dedicated their career to this work. You have hopes, you have a mission, and you want to get in front of this specific audience because you genuinely believe you can help them.
+    if contact_name:
+        recipient_line = f"You are writing directly to {contact_name} — a real person, not a booking form."
+        open_guidance = (
+            f"Open by connecting with {contact_name} as a person. "
+            "Reference something real and specific about them — their work, "
+            "their show's point of view, a theme they champion, or something "
+            "from their background that genuinely resonates with you. "
+            "Make it clear you know who they are, not just what their show is called."
+        )
+    else:
+        recipient_line = f"You are writing to the person who books or hosts {lead_name} — you don't have their name, but you are still writing to a human being, not a logo."
+        open_guidance = (
+            f"Open by connecting with the soul of {lead_name} — the reason it exists, "
+            "the community it serves, what makes it different. Show that you have paid "
+            "attention to their work, not just googled their name. Make the reader feel "
+            "seen and valued before you say anything about yourself."
+        )
 
-Write this email AS {speaker_name}, in FIRST PERSON. This is not a template. This is you, writing from the heart, based on everything you know about yourself and everything you have learned about {lead_name}.
+    prompt = f"""You are {speaker_name}. You are at your desk writing a personal note — not a pitch deck, not a template, a note.
+
+{recipient_line}
+
+You have {years} years of experience. You are a practitioner, not just a speaker. You have a real mission. But right now none of that matters until you make a human connection first.
+
+{open_guidance}
+
+THEN — and only then — bridge naturally to why you think your work could genuinely serve their audience. This is not a hard sell. It is one professional reaching out to another, saying: I think there's something here worth a conversation.
 
 {speaker_ctx}
 
 {lead_ctx}
 
-WRITING RULES:
-1. Write in first person — "I", "my", "me" — this is YOUR voice, not a pitch template
-2. Be specific — reference actual details from the destination (name, theme, audience)
-3. Be specific about yourself — reference real credentials, real experience, real impact
-4. Show vulnerability and humanity — you are a real person who cares about this work
-5. 150-250 words in the body (not counting subject line)
-6. Do NOT use:
-   - "I'm excited to..." or "I'd love to..."
-   - "I'm reaching out because..."
-   - Corporate boilerplate or filler phrases
-   - Bullet point lists inside the body
-   - AI-sounding transitions like "Furthermore" or "Additionally"
-7. Write like a busy professional who sat down for 15 minutes to write something real — not like an AI
-8. End with a clear, low-pressure ask (15-min call, quick question, a simple yes/no)
+{person_ctx}
+
+TONE & STYLE:
+- Casual business — like a thoughtful text from a colleague, not a cover letter
+- Warm, direct, unhurried — you are not desperate, you are interested
+- First person throughout: "I", "my", "me" — your voice, your words
+- 150-220 words in the body
+- NO bullet points, NO headers, NO "I'm reaching out because", NO "I'd love to"
+- NO "I'm excited to...", NO corporate filler, NO AI transitions ("Furthermore", "Additionally")
+- Write like a busy human who carved out 10 minutes to say something real
+
+STRUCTURE (natural flow, not rigid sections):
+1. Personal connection — to them as a person or to what their show/conference stands for
+2. The bridge — one or two sentences connecting your work to their world
+3. The value — what their audience would actually walk away with (concrete, not vague)
+4. Soft close — a low-pressure ask; "happy to chat if it makes sense", "curious if there's a fit", a simple yes/no question
 
 Return in this EXACT format (nothing before SUBJECT:, nothing after the body):
-SUBJECT: [subject line]
+SUBJECT: [subject line — conversational, not a press release headline]
 ---
 [email body]"""
 
@@ -138,31 +183,35 @@ def _check_authenticity(client, model: str, profile: dict, lead: dict,
     speaker_name = profile.get('full_name', 'the speaker')
     lead_name = lead.get('conference_name', lead.get('title', 'the destination'))
 
+    contact_name = (
+        lead.get('contact_name', '') or lead.get('host_name', '')
+    ).strip()
+    recipient_label = contact_name if contact_name else f"the team at {lead_name}"
+
     prompt = f"""You are a seasoned communications expert and ruthless detector of AI-generated or templated content. Your job is to be a devil's advocate.
 
-A speaker named {speaker_name} ({profile.get('years_experience', '?')} years experience, {profile.get('credentials', '')}) has written the following email to {lead_name}.
+{speaker_name} ({profile.get('years_experience', '?')} years experience, {profile.get('credentials', '')}) has written the following outreach email to {recipient_label} at {lead_name}.
 
 SUBJECT: {subject}
 
 EMAIL:
 {body}
 
-Evaluate this email on four criteria. Score each 1-10 (10 = excellent):
+Evaluate on FIVE criteria. Score each 1-10:
 
-1. HUMAN — Does this read like a real person wrote it, or does it feel AI-generated / templated?
-2. PERSONAL — Is it specific to this speaker and this destination, or is it generic filler?
-3. VULNERABLE — Does the speaker show genuine humanity, personal stakes, or authentic emotion?
-4. REAL — Would a real event booker or podcast producer believe this was written personally to them?
+1. HUMAN — Does this read like a real person wrote it, or AI / template?
+2. PERSONAL — Is it specific to this speaker AND this recipient, or generic filler?
+3. PERSON-TO-PERSON — Does it connect with the INDIVIDUAL being addressed (their work, their perspective, who they are) — not just their conference or podcast brand?
+4. VULNERABLE — Does the speaker show genuine humanity, stakes, or authentic feeling?
+5. REAL — Would the recipient feel this was written specifically to them, not copy-pasted?
 
-Overall authenticity score = average of the four scores (round to nearest integer).
-
-PASS threshold: 7 or above.
-FAIL: below 7, needs revision.
+Overall score = average of five (round to integer).
+PASS threshold: 7 or above. FAIL: below 7.
 
 Return in this EXACT format:
 SCORE: [1-10]
 PASSES: [YES or NO]
-CRITIQUE: [2-3 specific, blunt sentences. Point to exact phrases that sound AI-generated or generic. Say what to fix.]"""
+CRITIQUE: [2-3 specific, blunt sentences. Name exact phrases that sound templated or AI. Specifically flag if the email talks to the brand/venue instead of the person. Say what to fix.]"""
 
     try:
         response = client.messages.create(
@@ -201,7 +250,13 @@ def _revise_email(client, model: str, profile: dict, lead: dict,
     speaker_name = profile.get('full_name', 'the speaker')
     lead_name = lead.get('conference_name', lead.get('title', 'the destination'))
 
-    prompt = f"""You are {speaker_name}. You wrote an outreach email and a communications expert gave you this critique:
+    contact_name = (
+        lead.get('contact_name', '') or lead.get('host_name', '')
+    ).strip()
+    contact_bio = lead.get('contact_bio', '')
+    recipient_label = contact_name if contact_name else f"the person at {lead_name}"
+
+    prompt = f"""You are {speaker_name}. A communications expert reviewed your outreach email and gave you this critique:
 
 CRITIQUE: {critique}
 
@@ -210,12 +265,15 @@ Subject: {subject}
 ---
 {body}
 
-Rewrite the email. Keep what works. Fix what sounds generic or AI-generated. Make it more personal, more human, more specific to who you are and who they are. Keep it 150-250 words.
+Rewrite it. Keep what works. Fix what sounds generic or AI-generated.
 
-Quick reminders:
+The most important thing: this email goes to a real person — {recipient_label}. If you are talking to their brand or their show instead of to THEM as a human being, fix that first.{(' Here is what you know about them: ' + contact_bio) if contact_bio else ''}
+
+Reminders:
 - You are {speaker_name}, {profile.get('credentials', '')}, {profile.get('years_experience', '')} years of experience
-- Writing to: {lead_name}
-- You are writing in first person, from your own perspective
+- Casual-business tone — warm, direct, human — not corporate
+- First person throughout, 150-220 words
+- CTA is soft and at the end, not the centerpiece
 
 Return in this EXACT format:
 SUBJECT: [subject line]
@@ -349,7 +407,7 @@ YOUR KEY DISCUSSION POINTS:
 
 def _build_lead_context(lead: dict) -> str:
     """Build destination/lead context string for prompts."""
-    return f"""WHERE YOU ARE WRITING TO (the destination — be specific about this in your email):
+    return f"""THE SHOW / EVENT (use this to understand the world you're writing into):
 Name: {lead.get('conference_name', lead.get('title', ''))}
 Type: {lead.get('event_type', 'Conference')}
 Theme / Description: {lead.get('description', '')[:400]}
@@ -358,6 +416,46 @@ Location: {lead.get('location', '')}
 Date: {lead.get('event_date', '')}
 URL: {lead.get('url', '')}
 Best matched topic from your repertoire: {lead.get('best_topic', '')}"""
+
+
+def _build_person_context(lead: dict) -> str:
+    """Build contact-person context block for prompts.
+
+    Pulls from contact_name / contact_title / contact_linkedin / contact_bio
+    on the lead dict (populated by enrichment pipeline). Falls back to
+    host_name for podcasts. Returns an empty string if no person data exists.
+    """
+    contact_name = (
+        lead.get('contact_name', '') or lead.get('host_name', '')
+    ).strip()
+    contact_title = lead.get('contact_title', '').strip()
+    contact_linkedin = (
+        lead.get('contact_linkedin', '')
+        or lead.get('social_links', {}).get('linkedin', '')
+    ).strip()
+    contact_bio = lead.get('contact_bio', '').strip()
+
+    if not any([contact_name, contact_linkedin, contact_bio]):
+        return (
+            "PERSON YOU ARE WRITING TO: Unknown — no contact info found. "
+            "Bridge the gap by connecting deeply with the show/event's mission and voice. "
+            "Write as if you are speaking to the human who built it."
+        )
+
+    lines = ["THE PERSON YOU ARE WRITING TO (make a human connection with them):"]
+    if contact_name:
+        title_str = f" — {contact_title}" if contact_title else ""
+        lines.append(f"Name: {contact_name}{title_str}")
+    if contact_linkedin:
+        lines.append(f"LinkedIn: {contact_linkedin}")
+    if contact_bio:
+        lines.append(f"About them: {contact_bio[:400]}")
+    lines.append(
+        "\nUse this to open with something genuine — a specific observation about their "
+        "work, a theme they care about, or something in their background that connects "
+        "to your own story. Do NOT compliment them generically. Be specific."
+    )
+    return '\n'.join(lines)
 
 
 def _parse_email_response(text: str, profile: dict, lead: dict) -> tuple:
@@ -385,17 +483,22 @@ def _fallback_email(profile: dict, lead: dict) -> tuple:
     years = profile.get('years_experience', 'many')
     lead_name = lead.get('conference_name', lead.get('title', 'your event'))
     topic = lead.get('best_topic', '').split(':')[0].strip()
+    contact_name = (
+        lead.get('contact_name', '') or lead.get('host_name', '')
+    ).strip()
 
-    subject = f"Speaking proposal — {topic}" if topic else f"Speaking inquiry for {lead_name}"
+    greeting = f"Hey {contact_name.split()[0]}," if contact_name else "Hey,"
+    subject = f"Speaking proposal — {topic}" if topic else f"Quick note re: {lead_name}"
+
     body = (
-        f"My name is {name}{', ' + cred if cred else ''}, and after {years} years in this "
-        f"field I still get energized by the chance to get in front of an audience that cares "
-        f"about what I care about.\n\n"
-        f"{lead_name} looks like exactly that kind of event. The challenges your audience is "
-        f"working through are ones I have spent my career addressing, and I believe I have "
-        f"something concrete to offer them — not theory, but hard-won perspective from "
-        f"real-world practice.\n\n"
-        f"Would you have 15 minutes for a quick call? I would rather show you what I can "
-        f"bring to your stage than try to fit it into an email."
+        f"{greeting}\n\n"
+        f"I've been following {lead_name} for a while and the work you're doing there "
+        f"genuinely resonates with me. The audience you've built — people who care enough "
+        f"to show up — is exactly the kind I do my best work in front of.\n\n"
+        f"I'm {name}{', ' + cred if cred else ''}. After {years} years in this field I've "
+        f"stopped collecting credentials and started focusing on what actually moves people. "
+        f"{'The topic I have in mind — ' + topic + ' — ' if topic else ''}I think it lands "
+        f"differently when the room is already invested, which yours is.\n\n"
+        f"Would it make sense to find 15 minutes? Happy to make it easy on your end."
     )
     return subject, body
