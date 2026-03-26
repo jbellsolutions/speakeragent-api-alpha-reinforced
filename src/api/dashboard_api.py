@@ -313,7 +313,7 @@ def _regen_conf_pitches_worker(
     profile_path: str,
     triage_filter: str = '',
     force: bool = False,
-    max_workers: int = 5,
+    max_workers: int = 10,
 ):
     """Background worker: regenerate hooks + emails for all conference leads of a speaker.
 
@@ -1233,7 +1233,7 @@ def regenerate_conf_pitches(
         "speaker_id": speaker_id,
         "triage_filter": triage or "all",
         "force": force,
-        "message": "Conference pitch regeneration running in background (5 parallel).",
+        "message": "Conference pitch regeneration running in background (10 parallel).",
     }
 
 
