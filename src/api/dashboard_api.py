@@ -308,33 +308,60 @@ def _run_podcast_scout_for_speaker(speaker_id: str, profile_path: str, persona_r
 
 # ── Pitch Regeneration Workers ─────────────────────────────────────────────
 
-def _regen_conf_pitches_worker(speaker_id: str, profile_path: str, triage_filter: str = ''):
-    """Background worker: regenerate hooks + emails for all conference leads of a speaker."""
-    try:
-        from src.agent.pitch import generate_hook
-        from src.agent.email_writer import generate_outreach_email
-        from src.agent.scout import load_profile
+def _regen_conf_pitches_worker(
+    speaker_id: str,
+    profile_path: str,
+    triage_filter: str = '',
+    force: bool = False,
+    max_workers: int = 5,
+):
+    """Background worker: regenerate hooks + emails for all conference leads of a speaker.
 
+    Processes up to max_workers leads in parallel via ThreadPoolExecutor.
+    force=False skips leads that already have a hook (safe reruns after partial failures).
+    """
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    from src.agent.pitch import generate_hook
+    from src.agent.email_writer import generate_outreach_email
+    from src.agent.scout import load_profile
+
+    try:
         settings = Settings()
         profile_path = _rebuild_profile_from_airtable(speaker_id, profile_path)
         profile = load_profile(profile_path)
 
         at = get_airtable()
         records = at.get_leads(speaker_id=speaker_id, triage=triage_filter)
-        logger.info(f"[REGEN] {len(records)} conference leads to regenerate for speaker={speaker_id}")
+        logger.info(
+            f"[REGEN] {len(records)} conference leads fetched for speaker={speaker_id} "
+            f"(force={force}, workers={max_workers})"
+        )
 
-        updated = 0
+        # Pre-filter: skip records missing required fields or already done (if not force)
+        to_process = []
         skipped = 0
         for rec in records:
             fields = rec.get('fields', {})
-            record_id = rec['id']
             conf_name = fields.get('Conference Name', '')
             best_topic = fields.get('Suggested Talk', '')
             if not conf_name or not best_topic:
                 skipped += 1
                 continue
+            if not force and fields.get('The Hook', '').strip():
+                skipped += 1
+                logger.info(f"[REGEN] Skipping '{conf_name}' — hook exists (use force=true to overwrite)")
+                continue
+            to_process.append(rec)
 
-            # Reconstruct scraped-compatible dict from stored Airtable fields
+        logger.info(f"[REGEN] {len(to_process)} to process, {skipped} skipped")
+
+        def _process_conf_lead(rec: dict) -> tuple:
+            """Process a single conference lead — returns (conf_name, success: bool)."""
+            fields = rec.get('fields', {})
+            record_id = rec['id']
+            conf_name = fields.get('Conference Name', '')
+            best_topic = fields.get('Suggested Talk', '')
+
             scraped = {
                 'title': conf_name,
                 'description': fields.get('Description', ''),
@@ -344,8 +371,6 @@ def _regen_conf_pitches_worker(speaker_id: str, profile_path: str, triage_filter
                 'contact_name': fields.get('Contact Name', ''),
                 'host_name': fields.get('Host Name', ''),
             }
-
-            # Reconstruct lead dict for the email writer
             lead = {
                 'conference_name': conf_name,
                 'event_type': fields.get('Type', 'Conference'),
@@ -360,63 +385,104 @@ def _regen_conf_pitches_worker(speaker_id: str, profile_path: str, triage_filter
                 'contact_bio': fields.get('Contact Bio', ''),
             }
 
-            try:
-                pitch = generate_hook(
-                    profile=profile,
-                    scraped=scraped,
-                    best_topic=best_topic,
-                    api_key=settings.CLAUDE_API_KEY,
-                    model=settings.CLAUDE_MODEL,
-                )
-                email = generate_outreach_email(
-                    profile=profile,
-                    lead=lead,
-                    api_key=settings.CLAUDE_API_KEY,
-                    model=settings.CLAUDE_MODEL,
-                )
-                at.update_lead(record_id, {
-                    'The Hook': pitch.get('hook', ''),
-                    'CTA': pitch.get('cta', ''),
-                    'Email Subject': email.get('email_subject', ''),
-                    'Email Draft': email.get('email_body', ''),
-                })
-                updated += 1
-                logger.info(f"[REGEN] Updated conference lead '{conf_name}' ({record_id})")
-            except Exception as e:
-                logger.error(f"[REGEN] Failed for '{conf_name}' ({record_id}): {e}")
-                skipped += 1
+            pitch = generate_hook(
+                profile=profile,
+                scraped=scraped,
+                best_topic=best_topic,
+                api_key=settings.CLAUDE_API_KEY,
+                model=settings.CLAUDE_MODEL,
+            )
+            email = generate_outreach_email(
+                profile=profile,
+                lead=lead,
+                api_key=settings.CLAUDE_API_KEY,
+                model=settings.CLAUDE_MODEL,
+                max_revisions=1,  # 1 revision max during regen (faster than default 2)
+            )
+            at.update_lead(record_id, {
+                'The Hook': pitch.get('hook', ''),
+                'CTA': pitch.get('cta', ''),
+                'Email Subject': email.get('email_subject', ''),
+                'Email Draft': email.get('email_body', ''),
+            })
+            return conf_name, True
 
-        logger.info(f"[REGEN] Conferences done — {updated} updated, {skipped} skipped (speaker={speaker_id})")
+        updated = 0
+        failed = 0
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = {executor.submit(_process_conf_lead, rec): rec for rec in to_process}
+            for future in as_completed(futures):
+                rec = futures[future]
+                conf_name = rec.get('fields', {}).get('Conference Name', rec['id'])
+                try:
+                    _, ok = future.result()
+                    updated += 1
+                    logger.info(f"[REGEN] ✓ '{conf_name}'")
+                except Exception as e:
+                    failed += 1
+                    logger.error(f"[REGEN] ✗ '{conf_name}': {e}")
+
+        logger.info(
+            f"[REGEN] Conferences done — {updated} updated, {skipped} skipped, "
+            f"{failed} failed (speaker={speaker_id})"
+        )
     except Exception as e:
         logger.error(f"[REGEN] Conference worker failed for speaker={speaker_id}: {e}", exc_info=True)
 
 
-def _regen_podcast_pitches_worker(speaker_id: str, profile_path: str, triage_filter: str = ''):
-    """Background worker: regenerate hooks for all podcast leads of a speaker."""
-    try:
-        from src.agent.podcast_scout import _generate_podcast_hook
-        from src.agent.scout import load_profile
+def _regen_podcast_pitches_worker(
+    speaker_id: str,
+    profile_path: str,
+    triage_filter: str = '',
+    force: bool = False,
+    max_workers: int = 5,
+):
+    """Background worker: regenerate hooks for all podcast leads of a speaker.
 
+    Processes up to max_workers leads in parallel via ThreadPoolExecutor.
+    force=False skips leads that already have a hook (safe reruns after partial failures).
+    """
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    from src.agent.podcast_scout import _generate_podcast_hook
+    from src.agent.scout import load_profile
+
+    try:
         settings = Settings()
         profile_path = _rebuild_profile_from_airtable(speaker_id, profile_path)
         profile = load_profile(profile_path)
 
         at = get_airtable()
         records = at.get_podcasts(speaker_id=speaker_id, triage=triage_filter)
-        logger.info(f"[REGEN] {len(records)} podcast leads to regenerate for speaker={speaker_id}")
+        logger.info(
+            f"[REGEN] {len(records)} podcast leads fetched for speaker={speaker_id} "
+            f"(force={force}, workers={max_workers})"
+        )
 
-        updated = 0
+        # Pre-filter
+        to_process = []
         skipped = 0
         for rec in records:
             fields = rec.get('fields', {})
-            record_id = rec['id']
             podcast_name = fields.get('Podcast Name', '')
             best_topic = fields.get('Best Topic', '')
             if not podcast_name or not best_topic:
                 skipped += 1
                 continue
+            if not force and fields.get('The Hook', '').strip():
+                skipped += 1
+                logger.info(f"[REGEN] Skipping '{podcast_name}' — hook exists (use force=true to overwrite)")
+                continue
+            to_process.append(rec)
 
-            # Reconstruct podcast-compatible dict from stored Airtable fields
+        logger.info(f"[REGEN] {len(to_process)} to process, {skipped} skipped")
+
+        def _process_podcast_lead(rec: dict) -> tuple:
+            """Process a single podcast lead — returns (podcast_name, success: bool)."""
+            fields = rec.get('fields', {})
+            record_id = rec['id']
+            podcast_name = fields.get('Podcast Name', '')
+            best_topic = fields.get('Best Topic', '')
+
             podcast = {
                 'podcast_name': podcast_name,
                 'host_name': fields.get('Host Name', ''),
@@ -425,26 +491,38 @@ def _regen_podcast_pitches_worker(speaker_id: str, profile_path: str, triage_fil
                 'contact_linkedin': fields.get('Contact LinkedIn', ''),
                 'contact_bio': fields.get('Contact Bio', ''),
             }
+            pitch = _generate_podcast_hook(
+                profile=profile,
+                podcast=podcast,
+                best_topic=best_topic,
+                api_key=settings.CLAUDE_API_KEY,
+                model=settings.CLAUDE_MODEL,
+            )
+            at.update_podcast(record_id, {
+                'The Hook': pitch.get('hook', ''),
+                'CTA': pitch.get('cta', ''),
+            })
+            return podcast_name, True
 
-            try:
-                pitch = _generate_podcast_hook(
-                    profile=profile,
-                    podcast=podcast,
-                    best_topic=best_topic,
-                    api_key=settings.CLAUDE_API_KEY,
-                    model=settings.CLAUDE_MODEL,
-                )
-                at.update_podcast(record_id, {
-                    'The Hook': pitch.get('hook', ''),
-                    'CTA': pitch.get('cta', ''),
-                })
-                updated += 1
-                logger.info(f"[REGEN] Updated podcast lead '{podcast_name}' ({record_id})")
-            except Exception as e:
-                logger.error(f"[REGEN] Failed for '{podcast_name}' ({record_id}): {e}")
-                skipped += 1
+        updated = 0
+        failed = 0
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = {executor.submit(_process_podcast_lead, rec): rec for rec in to_process}
+            for future in as_completed(futures):
+                rec = futures[future]
+                podcast_name = rec.get('fields', {}).get('Podcast Name', rec['id'])
+                try:
+                    _, ok = future.result()
+                    updated += 1
+                    logger.info(f"[REGEN] ✓ '{podcast_name}'")
+                except Exception as e:
+                    failed += 1
+                    logger.error(f"[REGEN] ✗ '{podcast_name}': {e}")
 
-        logger.info(f"[REGEN] Podcasts done — {updated} updated, {skipped} skipped (speaker={speaker_id})")
+        logger.info(
+            f"[REGEN] Podcasts done — {updated} updated, {skipped} skipped, "
+            f"{failed} failed (speaker={speaker_id})"
+        )
     except Exception as e:
         logger.error(f"[REGEN] Podcast worker failed for speaker={speaker_id}: {e}", exc_info=True)
 
@@ -996,10 +1074,11 @@ def trigger_podcast_scout(
 def regenerate_conf_pitches(
     speaker_id: str,
     triage: Optional[str] = Query(None, description="GREEN, YELLOW, RED — omit for all"),
+    force: bool = Query(False, description="If false, skips leads that already have a hook"),
     _: None = Depends(verify_api_key),
 ):
     """Regenerate hooks + email drafts for all existing conference leads for a speaker.
-    Runs in the background — returns immediately. Watch Railway logs for [REGEN] progress.
+    Runs in parallel (5 leads at a time). Returns immediately — watch Railway logs for [REGEN] progress.
     """
     at = get_airtable()
     persona = at.get_persona(speaker_id)
@@ -1010,7 +1089,7 @@ def regenerate_conf_pitches(
     )
     thread = threading.Thread(
         target=_regen_conf_pitches_worker,
-        args=(speaker_id, profile_path, triage or ''),
+        args=(speaker_id, profile_path, triage or '', force),
         daemon=True,
     )
     thread.start()
@@ -1018,7 +1097,8 @@ def regenerate_conf_pitches(
         "status": "started",
         "speaker_id": speaker_id,
         "triage_filter": triage or "all",
-        "message": "Conference pitch regeneration running in background.",
+        "force": force,
+        "message": "Conference pitch regeneration running in background (5 parallel).",
     }
 
 
@@ -1026,10 +1106,11 @@ def regenerate_conf_pitches(
 def regenerate_podcast_pitches(
     speaker_id: str,
     triage: Optional[str] = Query(None, description="GREEN, YELLOW, RED — omit for all"),
+    force: bool = Query(False, description="If false, skips leads that already have a hook"),
     _: None = Depends(verify_api_key),
 ):
     """Regenerate hooks for all existing podcast leads for a speaker.
-    Runs in the background — returns immediately. Watch Railway logs for [REGEN] progress.
+    Runs in parallel (5 leads at a time). Returns immediately — watch Railway logs for [REGEN] progress.
     """
     at = get_airtable()
     persona = at.get_persona(speaker_id)
@@ -1040,7 +1121,7 @@ def regenerate_podcast_pitches(
     )
     thread = threading.Thread(
         target=_regen_podcast_pitches_worker,
-        args=(speaker_id, profile_path, triage or ''),
+        args=(speaker_id, profile_path, triage or '', force),
         daemon=True,
     )
     thread.start()
@@ -1048,7 +1129,8 @@ def regenerate_podcast_pitches(
         "status": "started",
         "speaker_id": speaker_id,
         "triage_filter": triage or "all",
-        "message": "Podcast pitch regeneration running in background.",
+        "force": force,
+        "message": "Podcast pitch regeneration running in background (5 parallel).",
     }
 
 
