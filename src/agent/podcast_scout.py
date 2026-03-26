@@ -501,70 +501,143 @@ def _generate_podcast_hook(
     api_key: str,
     model: str,
 ) -> dict:
-    """Generate a pitch hook specifically for a podcast appearance."""
-    # Build a scraped-like dict that the existing hook generator can use
-    scraped_compat = {
-        'title': podcast.get('podcast_name', ''),
-        'description': podcast.get('description', '')[:300],
-        'full_text': podcast.get('description', ''),
-        'url': podcast.get('website_url', ''),
-    }
+    """Generate a first-person pitch hook for a podcast appearance.
 
-    # Use existing hook generator with podcast context
+    Hook + CTA are both AI-generated per podcast (not templated).
+    """
+    import random
+
+    podcast_name = podcast.get('podcast_name', 'the podcast')
+    host_name = podcast.get('host_name', '').strip()
+
+    # Build recipient-aware prompt framing
+    if host_name:
+        recipient_line = (
+            f"You are writing a short personal note to {host_name}, "
+            f"the host of {podcast_name}. You know who they are. Speak to them directly."
+        )
+    else:
+        recipient_line = (
+            f"You are writing a short personal note to whoever hosts {podcast_name}. "
+            f"You don't have their name — that's fine. Write like you're texting "
+            f"the one person who'll read this. 'Hey — I caught your episode on...' "
+            f"style. Do NOT say 'Dear Host', 'Dear Producer', or anything that "
+            f"exposes the gap. Just talk to them."
+        )
+
+    prompt = f"""You are {profile.get('full_name')}, {profile.get('credentials')}, {profile.get('years_experience')} years of experience, author of "{profile.get('book_title')}".
+
+{recipient_line}
+
+This is not a pitch deck. It is the first thing a real person reads from you.
+
+ABOUT THE PODCAST:
+{podcast.get('description', '')[:300]}
+Your matched topic: {best_topic}
+
+WRITE IN FIRST PERSON — "I", "my", "me". You are {profile.get('full_name')}.
+
+RULES:
+1. Open with something genuine — connect to their show, their angle, the kind of conversations they have
+2. Bridge naturally to your work and why it would make a good episode for THIS audience
+3. Casual-business tone — warm and direct, like a thoughtful DM, not a press release
+4. Do NOT use "I'm excited to", "I'd love to", "I'm reaching out", or any corporate filler
+5. Do NOT use "Furthermore", "Additionally", "In addition", or any AI transitions
+6. The hook is the connection. The CTA is a separate soft close.
+
+Return in this EXACT format:
+HOOK: [your 2-3 sentence note, 50-80 words — the connection and the bridge]
+CTA: [one soft-close sentence, 15-25 words — a low-pressure question or offer]"""
+
+    hook = ''
+    cta = ''
+
     try:
         import anthropic
         client = anthropic.Anthropic(api_key=api_key)
 
-        podcast_name = podcast.get('podcast_name', 'the podcast')
-        host_name = podcast.get('host_name', 'the host')
-
-        prompt = f"""Generate a concise, personalized pitch (50-80 words) for a speaker pitching to be a PODCAST GUEST.
-
-SPEAKER: {profile.get('full_name')}, {profile.get('credentials')}, {profile.get('years_experience')} years experience, author of "{profile.get('book_title')}"
-PODCAST: {podcast_name}
-HOST: {host_name}
-PODCAST DESCRIPTION: {podcast.get('description', '')[:300]}
-MATCHED TOPIC: {best_topic}
-
-REQUIREMENTS:
-1. Reference the SPECIFIC podcast by name
-2. Mention why the speaker is a great fit for THIS podcast's audience
-3. Pick the ONE credential most relevant to THIS podcast
-4. Show how the matched topic would make a compelling episode
-5. 2-3 sentences, 50-80 words, conversational but professional tone
-6. Do NOT use generic phrases like "I'm excited to" or "I'd love to"
-7. End with something that creates curiosity about the episode topic
-
-Return ONLY the hook text, nothing else."""
-
         response = client.messages.create(
             model=model,
-            max_tokens=150,
+            max_tokens=200,
             messages=[{'role': 'user', 'content': prompt}]
         )
-        hook = response.content[0].text.strip()
-        if hook.startswith('"') and hook.endswith('"'):
-            hook = hook[1:-1]
+        text = response.content[0].text.strip()
+
+        # Remove surrounding quotes
+        if text.startswith('"') and text.endswith('"'):
+            text = text[1:-1]
+
+        # Parse HOOK: / CTA: format
+        from src.agent.pitch import _parse_hook_cta
+        hook, cta = _parse_hook_cta(text)
+
     except Exception as e:
         logger.error(f"Podcast hook generation failed: {e}")
-        name = profile.get('full_name', 'The speaker')
-        hook = (
-            f"With {profile.get('years_experience', 'extensive')} years of expertise, "
-            f"{name} brings unique insights on {best_topic.split(':')[0].strip()} "
-            f"that would resonate deeply with {podcast_name}'s audience."
-        )
+        hook = _podcast_fallback_hook(profile, podcast, best_topic)
 
-    cta = (
-        f"I'd welcome a quick chat to discuss how {profile.get('full_name', 'the speaker')}'s "
-        f'perspective on "{best_topic}" could make a compelling episode for '
-        f"{podcast_name}. Would a 10-minute call work?"
-    )
+    # Fallback CTA if AI didn't produce one
+    if not cta:
+        cta = _podcast_fallback_cta(podcast_name)
 
     return {
         'hook': hook,
         'cta': cta,
         'suggested_talk': best_topic,
     }
+
+
+def _podcast_fallback_hook(profile: dict, podcast: dict, best_topic: str) -> str:
+    """First-person fallback hook when Claude is unavailable for podcasts."""
+    import random
+
+    years = profile.get('years_experience', 'many')
+    show = podcast.get('podcast_name', 'your show')
+    topic = best_topic.split(':')[0].strip()
+    host_name = podcast.get('host_name', '').strip()
+    first_name = host_name.split()[0] if host_name else ''
+
+    variants = [
+        (
+            f"{'Hey ' + first_name + ' — ' if first_name else 'Hey — '}"
+            f"I've been listening to {show} and the conversations you're having "
+            f"are the same ones I've been living for {years} years. My work around "
+            f"{topic} comes from practice, not theory — and I think your listeners "
+            f"would hear the difference."
+        ),
+        (
+            f"{'Hey ' + first_name + ', ' if first_name else ''}"
+            f"There's a reason I'm reaching out about {show} specifically. "
+            f"After {years} years working on {topic}, I've learned that the best "
+            f"conversations happen when the audience already cares — and yours does."
+        ),
+        (
+            f"{'Hey ' + first_name + ' — ' if first_name else 'Hey — '}"
+            f"What {show} is doing resonates with me. I've spent {years} years "
+            f"in the trenches on {topic} and your audience strikes me as people "
+            f"who'd rather hear from someone who's done it than someone who's "
+            f"studied it."
+        ),
+        (
+            f"{'Hey ' + first_name + ', ' if first_name else ''}"
+            f"I found {show} while digging into who's doing the real work on "
+            f"{topic}. After {years} years in this space, I've got a perspective "
+            f"that doesn't come from textbooks — and I think it would make for "
+            f"a good episode."
+        ),
+    ]
+    return random.choice(variants)
+
+
+def _podcast_fallback_cta(podcast_name: str) -> str:
+    """Varied first-person soft CTA for podcasts when AI doesn't produce one."""
+    import random
+    variants = [
+        f"Would it be worth a quick conversation to see if there's an episode here?",
+        f"Curious if this resonates — happy to hear either way.",
+        f"If this sounds like it could work for {podcast_name}, I'm easy to reach.",
+        f"Would a 10-minute call make sense to see if there's a fit?",
+    ]
+    return random.choice(variants)
 
 
 def run_podcast_scout(

@@ -186,7 +186,26 @@ def _check_authenticity(client, model: str, profile: dict, lead: dict,
     contact_name = (
         lead.get('contact_name', '') or lead.get('host_name', '')
     ).strip()
+    has_person_info = bool(
+        contact_name
+        or lead.get('contact_bio', '')
+        or lead.get('contact_linkedin', '')
+    )
     recipient_label = contact_name if contact_name else f"the team at {lead_name}"
+
+    # Criterion 3 adapts based on whether we actually have person info
+    if has_person_info:
+        criterion_3 = (
+            "3. PERSON-TO-PERSON — Does it connect with the INDIVIDUAL being "
+            "addressed (their work, their perspective, who they are) — not just "
+            "their conference or podcast brand?"
+        )
+    else:
+        criterion_3 = (
+            "3. PERSON-TO-PERSON — Does it feel addressed to a specific human "
+            "(even unnamed) rather than a faceless organization? Does it read like "
+            "one person talking to another, not a press release or form letter?"
+        )
 
     prompt = f"""You are a seasoned communications expert and ruthless detector of AI-generated or templated content. Your job is to be a devil's advocate.
 
@@ -201,7 +220,7 @@ Evaluate on FIVE criteria. Score each 1-10:
 
 1. HUMAN — Does this read like a real person wrote it, or AI / template?
 2. PERSONAL — Is it specific to this speaker AND this recipient, or generic filler?
-3. PERSON-TO-PERSON — Does it connect with the INDIVIDUAL being addressed (their work, their perspective, who they are) — not just their conference or podcast brand?
+{criterion_3}
 4. VULNERABLE — Does the speaker show genuine humanity, stakes, or authentic feeling?
 5. REAL — Would the recipient feel this was written specifically to them, not copy-pasted?
 
@@ -437,9 +456,11 @@ def _build_person_context(lead: dict) -> str:
 
     if not any([contact_name, contact_linkedin, contact_bio]):
         return (
-            "PERSON YOU ARE WRITING TO: Unknown — no contact info found. "
-            "Bridge the gap by connecting deeply with the show/event's mission and voice. "
-            "Write as if you are speaking to the human who built it."
+            "PERSON YOU ARE WRITING TO: You don't have their name or profile. "
+            "That's okay — write to the human behind the work. Talk to them like "
+            "you're texting the one person who'll read this. 'Hey — I've been "
+            "watching what you're doing with...' style. Never 'Dear Team' or "
+            "'Dear Organizer'. Just talk to them."
         )
 
     lines = ["THE PERSON YOU ARE WRITING TO (make a human connection with them):"]
