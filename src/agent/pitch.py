@@ -108,6 +108,183 @@ CTA: [one soft-close sentence, 15-25 words — a low-pressure question or offer]
     }
 
 
+def generate_conf_regen_single_shot(
+    profile: dict,
+    scraped: dict,
+    lead: dict,
+    best_topic: str,
+    api_key: str,
+    model: str = 'claude-sonnet-4-20250514',
+) -> dict:
+    """Generate hook, CTA, email subject, and email body in a single LLM call.
+
+    Used during conference regen to cut 3-4 sequential calls down to 1.
+
+    Returns dict with keys: hook, cta, email_subject, email_body.
+    """
+    conf_name = scraped.get('title') or 'the conference'
+    conf_desc = scraped.get('description', '')[:300]
+    contact_name = (
+        scraped.get('contact_name', '') or scraped.get('host_name', '')
+    ).strip()
+    contact_bio = lead.get('contact_bio', '').strip()
+    contact_linkedin = lead.get('contact_linkedin', '').strip()
+    speaker_name = profile.get('full_name', '')
+    years = profile.get('years_experience', 'many')
+
+    if contact_name:
+        recipient_hook_line = (
+            f"You are writing to {contact_name} at {conf_name}. "
+            f"You know who they are. Speak to them directly."
+        )
+        recipient_email_line = f"You are writing directly to {contact_name} — a real person, not a booking form."
+        open_guidance = (
+            f"Open by connecting with {contact_name} as a person. "
+            "Reference something real and specific about them — their work, "
+            "their show's point of view, or something from their background "
+            "that genuinely resonates with you."
+        )
+    else:
+        recipient_hook_line = (
+            f"You are writing to whoever runs {conf_name}. "
+            f"Write like you're texting the one person who'll read this. "
+            f"Do NOT say 'Dear Team' or 'Dear Conference Organizer'."
+        )
+        recipient_email_line = (
+            f"You are writing to the person who books or hosts {conf_name} — "
+            "you don't have their name, but you are still writing to a human being."
+        )
+        open_guidance = (
+            f"Open by connecting with the soul of {conf_name} — the reason it exists, "
+            "the community it serves, what makes it different."
+        )
+
+    person_block = ''
+    if any([contact_name, contact_bio, contact_linkedin]):
+        lines = ['THE PERSON YOU ARE WRITING TO:']
+        if contact_name:
+            lines.append(f"Name: {contact_name}")
+        if contact_linkedin:
+            lines.append(f"LinkedIn: {contact_linkedin}")
+        if contact_bio:
+            lines.append(f"About them: {contact_bio[:400]}")
+        person_block = '\n'.join(lines)
+
+    topics = profile.get('topics', [])
+    topic_list = '\n'.join([
+        f"  - {t.get('topic', '')}: {t.get('description', '')[:150]}"
+        for t in topics[:3]
+    ])
+
+    prompt = f"""You are {speaker_name}, {profile.get('credentials', '')}, {years} years of experience, author of "{profile.get('book_title', '')}".
+
+{recipient_hook_line}
+
+Generate FOUR things in a single pass:
+
+HOOK (2-3 sentences, 50-80 words): A personal opening that connects your work to this specific event. First person. Warm and direct.
+CTA (1 sentence, 15-25 words): A soft-close — low-pressure question or offer. Not desperate.
+SUBJECT LINE: Conversational — what a real person would write, not a press release.
+EMAIL BODY (150-220 words): A full outreach email. {recipient_email_line} {open_guidance} Then bridge naturally to why your work serves their audience. Soft CTA at the end. No bullet points, no headers, no "I'm reaching out because", no corporate filler.
+
+ABOUT THE EVENT:
+Name: {conf_name}
+Description: {conf_desc}
+Audience: {_guess_audience(scraped)}
+Location: {lead.get('location', '')}
+Date: {lead.get('event_date', '')}
+Your matched topic: {best_topic}
+
+ABOUT YOU:
+Credentials: {profile.get('credentials', '')}
+Bio: {profile.get('bio', '')[:600]}
+Topics: {topic_list}
+
+{person_block}
+
+Return in this EXACT format — nothing before HOOK:, nothing after the email body:
+HOOK: [hook text]
+CTA: [cta text]
+SUBJECT: [subject line]
+---
+[email body]"""
+
+    try:
+        client = anthropic.Anthropic(api_key=api_key)
+        response = client.messages.create(
+            model=model,
+            max_tokens=700,
+            messages=[{'role': 'user', 'content': prompt}],
+        )
+        text = response.content[0].text.strip()
+        return _parse_single_shot(text, profile, scraped, lead, best_topic)
+    except Exception as e:
+        logger.error(f"[SingleShot] Conference regen failed: {e}")
+        hook = _fallback_hook(profile, scraped, best_topic)
+        cta = _fallback_cta(conf_name)
+        subject, body = _fallback_conf_email(profile, lead)
+        return {'hook': hook, 'cta': cta, 'email_subject': subject, 'email_body': body}
+
+
+def _parse_single_shot(text: str, profile: dict, scraped: dict, lead: dict, best_topic: str) -> dict:
+    """Parse the combined HOOK/CTA/SUBJECT/email body response."""
+    hook = ''
+    cta = ''
+    subject = ''
+    body = ''
+
+    # Split on --- to separate header fields from email body
+    if '---' in text:
+        header, body = text.split('---', 1)
+        body = body.strip()
+    else:
+        header = text
+
+    for line in header.split('\n'):
+        stripped = line.strip()
+        if stripped.startswith('HOOK:'):
+            hook = stripped[5:].strip().strip('"')
+        elif stripped.startswith('CTA:'):
+            cta = stripped[4:].strip().strip('"')
+        elif stripped.startswith('SUBJECT:'):
+            subject = stripped[8:].strip().strip('"')
+
+    conf_name = scraped.get('title') or 'the conference'
+    if not hook:
+        hook = _fallback_hook(profile, scraped, best_topic)
+    if not cta:
+        cta = _fallback_cta(conf_name)
+    if not subject or not body:
+        fb_subject, fb_body = _fallback_conf_email(profile, lead)
+        subject = subject or fb_subject
+        body = body or fb_body
+
+    return {'hook': hook, 'cta': cta, 'email_subject': subject, 'email_body': body}
+
+
+def _fallback_conf_email(profile: dict, lead: dict) -> tuple:
+    """Minimal fallback email for conference regen when Claude is unavailable."""
+    name = profile.get('full_name', '')
+    cred = profile.get('credentials', '')
+    years = profile.get('years_experience', 'many')
+    conf_name = lead.get('conference_name', 'your event')
+    topic = lead.get('best_topic', '').split(':')[0].strip()
+    contact_name = (lead.get('contact_name', '') or lead.get('host_name', '')).strip()
+
+    greeting = f"Hey {contact_name.split()[0]}," if contact_name else "Hey,"
+    subject = f"Speaking proposal — {topic}" if topic else f"Quick note re: {conf_name}"
+    body = (
+        f"{greeting}\n\n"
+        f"I've been watching what {conf_name} is building and the audience you've "
+        f"put together is exactly the kind I do my best work in front of.\n\n"
+        f"I'm {name}{', ' + cred if cred else ''}. After {years} years in this space "
+        f"my take on {topic + ' ' if topic else ''}has been shaped by real practice, "
+        f"not theory — and I think that distinction matters to your people.\n\n"
+        f"Would it make sense to find 15 minutes to see if there's a fit?"
+    )
+    return subject, body
+
+
 def _parse_hook_cta(text: str) -> tuple:
     """Parse HOOK: / CTA: format from Claude response.
 

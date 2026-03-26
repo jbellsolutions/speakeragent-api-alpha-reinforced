@@ -321,8 +321,7 @@ def _regen_conf_pitches_worker(
     force=False skips leads that already have a hook (safe reruns after partial failures).
     """
     from concurrent.futures import ThreadPoolExecutor, as_completed
-    from src.agent.pitch import generate_hook
-    from src.agent.email_writer import generate_outreach_email
+    from src.agent.pitch import generate_conf_regen_single_shot
     from src.agent.scout import load_profile
 
     try:
@@ -385,25 +384,19 @@ def _regen_conf_pitches_worker(
                 'contact_bio': fields.get('Contact Bio', ''),
             }
 
-            pitch = generate_hook(
+            result = generate_conf_regen_single_shot(
                 profile=profile,
                 scraped=scraped,
+                lead=lead,
                 best_topic=best_topic,
                 api_key=settings.CLAUDE_API_KEY,
                 model=settings.CLAUDE_MODEL,
             )
-            email = generate_outreach_email(
-                profile=profile,
-                lead=lead,
-                api_key=settings.CLAUDE_API_KEY,
-                model=settings.CLAUDE_MODEL,
-                max_revisions=1,  # 1 revision max during regen (faster than default 2)
-            )
             at.update_lead(record_id, {
-                'The Hook': pitch.get('hook', ''),
-                'CTA': pitch.get('cta', ''),
-                'Email Subject': email.get('email_subject', ''),
-                'Email Draft': email.get('email_body', ''),
+                'The Hook': result.get('hook', ''),
+                'CTA': result.get('cta', ''),
+                'Email Subject': result.get('email_subject', ''),
+                'Email Draft': result.get('email_body', ''),
             })
             return conf_name, True
 
