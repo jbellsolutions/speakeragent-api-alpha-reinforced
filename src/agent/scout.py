@@ -280,6 +280,7 @@ def run_scout(
             'Verification Status': verification['status'],
             'Verification Notes': verification.get('notes', ''),
             'Type': event_type,
+            'source_data': _detect_search_source(),
             'Contact Email': contact_email,
         }
         if contact_linkedin:
@@ -442,3 +443,21 @@ def _parse_date_to_iso(date_str: str) -> Optional[str]:
         except ValueError:
             continue
     return None
+
+
+def _detect_search_source() -> str:
+    """Detect which web search backend(s) are active based on configured API keys.
+
+    Returns a comma-separated string of active backends, e.g. 'Tavily', 'SerpAPI',
+    'Serper', or combinations like 'Tavily, SerpAPI'. Falls back to 'Web Search'
+    if no keys are found (shouldn't happen in production but safe default).
+    """
+    import os
+    sources = []
+    if os.getenv('TAVILY_API_KEY'):
+        sources.append('Tavily')
+    if os.getenv('SERP_API_KEY'):
+        sources.append('SerpAPI')
+    if os.getenv('SERPER_API_KEY'):
+        sources.append('Serper')
+    return ', '.join(sources) if sources else 'Web Search'

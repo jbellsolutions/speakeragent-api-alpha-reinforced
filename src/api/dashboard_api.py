@@ -534,6 +534,20 @@ def _run_apify_scraper_for_speaker(speaker_id: str, profile_path: str, persona_r
         logger.error(f"[APIFY] Scraper failed for {speaker_id}: {e}", exc_info=True)
 
 
+def _run_spotify_scraper_for_speaker(speaker_id: str, profile_path: str, persona_record_id: str = ''):
+    """Run the Spotify podcast scraper for a single speaker."""
+    try:
+        from src.api.spotify_podcast_scraper import run_spotify_podcast_scraper
+        profile_path = _ensure_profile_exists(speaker_id, profile_path)
+        logger.info(f"[SPOTIFY] Starting Spotify podcast scraper for {speaker_id}")
+        with open(profile_path) as f:
+            profile = json.load(f)
+        run_spotify_podcast_scraper(speaker_id, profile, persona_record_id)
+        logger.info(f"[SPOTIFY] Spotify podcast scraper finished for {speaker_id}")
+    except Exception as e:
+        logger.error(f"[SPOTIFY] Scraper failed for {speaker_id}: {e}", exc_info=True)
+
+
 def _run_daily_scout():
     """Run the scout pipeline for ALL active speakers."""
     try:
@@ -983,6 +997,13 @@ def trigger_scout(
             daemon=True,
         )
         apify_thread.start()
+
+        spotify_thread = threading.Thread(
+            target=_run_spotify_scraper_for_speaker,
+            args=(speaker_id, profile_path, persona_id or ''),
+            daemon=True,
+        )
+        spotify_thread.start()
 
         return {
             "status": "started",

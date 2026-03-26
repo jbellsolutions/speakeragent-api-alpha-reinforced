@@ -123,7 +123,7 @@ def _search_podcast_index(
 
             for feed in feeds:
                 results.append({
-                    'source': 'podcastindex',
+                    'source': 'Podcast Index',
                     'podcast_name': feed.get('title', ''),
                     'description': feed.get('description', ''),
                     'feed_url': feed.get('url', ''),
@@ -195,7 +195,7 @@ def _search_itunes(
 
             for item in items:
                 results.append({
-                    'source': 'itunes',
+                    'source': 'iTunes',
                     'podcast_name': item.get('collectionName', ''),
                     'description': item.get('description', '') or item.get('shortDescription', ''),
                     'feed_url': item.get('feedUrl', ''),
@@ -283,7 +283,7 @@ def _search_listen_notes(
                 listen_score_global_rank = pod.get('listen_score_global_rank', '')
 
                 results.append({
-                    'source': 'listennotes',
+                    'source': 'Listen Notes',
                     'podcast_name': pod.get('title_original', ''),
                     'description': pod.get('description_original', ''),
                     'feed_url': pod.get('rss', ''),
@@ -437,7 +437,7 @@ def _search_apify(
             items = items_resp.json()
             for item in items:
                 results.append({
-                    'source': 'apify',
+                    'source': 'Apple Podcasts',
                     'podcast_name': item.get('title') or item.get('name', ''),
                     'description': item.get('description', ''),
                     'feed_url': item.get('feedUrl') or item.get('feed_url', ''),

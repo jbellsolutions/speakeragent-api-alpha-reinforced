@@ -379,15 +379,30 @@ def run_scout_for_persona(speaker_id: str, persona_id: str, _: None = Depends(ve
                 except Exception as e:
                     logger.error(f"[SCOUT] Apify scraper failed for {speaker_id}: {e}", exc_info=True)
 
+            def _run_spotify():
+                try:
+                    if profile:
+                        from src.api.spotify_podcast_scraper import run_spotify_podcast_scraper
+                        logger.info(f"[SCOUT] Starting Spotify podcast scraper for {speaker_id}")
+                        run_spotify_podcast_scraper(speaker_id, profile, persona_id)
+                        logger.info(f"[SCOUT] Spotify podcast scraper finished for {speaker_id}")
+                    else:
+                        logger.warning(f"[SCOUT] No profile available — skipping Spotify scraper")
+                except Exception as e:
+                    logger.error(f"[SCOUT] Spotify scraper failed for {speaker_id}: {e}", exc_info=True)
+
             conf_thread = _threading.Thread(target=_run_conference_scout, daemon=True)
             podcast_thread = _threading.Thread(target=_run_podcast_scout, daemon=True)
             apify_thread = _threading.Thread(target=_run_apify, daemon=True)
+            spotify_thread = _threading.Thread(target=_run_spotify, daemon=True)
             conf_thread.start()
             podcast_thread.start()
             apify_thread.start()
+            spotify_thread.start()
             conf_thread.join()
             podcast_thread.join()
             apify_thread.join()
+            spotify_thread.join()
         finally:
             at.update_persona(record['id'], {'scout_status': 'Completed'})
             logger.info(f"[SCOUT] Marked scout_status=Completed for persona {persona_id}")

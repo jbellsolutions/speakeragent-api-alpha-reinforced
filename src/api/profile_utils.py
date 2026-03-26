@@ -220,16 +220,28 @@ def create_profile_and_run_scout(
             except Exception as _e:
                 logger.error(f'[PROFILE] Apify podcast scraper failed for {speaker_id}: {_e}', exc_info=True)
 
+        def _run_spotify_scraper():
+            try:
+                from src.api.spotify_podcast_scraper import run_spotify_podcast_scraper
+                logger.info(f'[PROFILE] Starting Spotify podcast scraper for {speaker_id}')
+                run_spotify_podcast_scraper(speaker_id, profile, persona_record_id)
+                logger.info(f'[PROFILE] Spotify podcast scraper finished for {speaker_id}')
+            except Exception as _e:
+                logger.error(f'[PROFILE] Spotify podcast scraper failed for {speaker_id}: {_e}', exc_info=True)
+
         conf_thread = _threading.Thread(target=_run_conference_scout, daemon=True)
         podcast_thread = _threading.Thread(target=_run_podcast_scout, daemon=True)
         pod_thread = _threading.Thread(target=_run_podcast_scraper, daemon=True)
+        spotify_thread = _threading.Thread(target=_run_spotify_scraper, daemon=True)
         conf_thread.start()
         podcast_thread.start()
         pod_thread.start()
-        # Wait for all three so the caller (daemon thread) knows when work is done
+        spotify_thread.start()
+        # Wait for all four so the caller (daemon thread) knows when work is done
         conf_thread.join()
         podcast_thread.join()
         pod_thread.join()
+        spotify_thread.join()
         logger.info(f'[PROFILE] All scouts completed for {speaker_id}')
 
     except Exception as e:

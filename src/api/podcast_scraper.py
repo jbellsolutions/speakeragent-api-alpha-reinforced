@@ -538,7 +538,7 @@ def _process_single_item(
     )
 
     # Step 2: Dedup check before expensive Claude calls
-    if at.lead_exists(speaker_id, podcast_name):
+    if at.podcast_exists(speaker_id, podcast_name):
         logger.info(f"[APIFY] [{idx}] SKIP: Duplicate — '{podcast_name}'")
         local['skipped_duplicate'] += 1
         return local
@@ -624,90 +624,48 @@ def _process_single_item(
             f"[APIFY] [{idx}] Hook skipped — RED lead (score {match_score} < 35)"
         )
 
-    # Step 7a: Save contact to Contacts table (separate from lead)
+    # Contact email for payload
     contact_email = scraped['emails'][0] if scraped.get('emails') else ''
-    if contact_email or scraped.get('contact_name'):
-        if contact_email and at.contact_exists(speaker_id, contact_email):
-            logger.info(
-                f"[APIFY] [{idx}] Contact already exists for {contact_email} — skipping create"
-            )
-        else:
-            contact_fields = {
-                'speaker_id': speaker_id,
-                'date_added': date.today().isoformat(),
-                'contact_type': 'Podcast',
-                'status': 'New',
-            }
-            if scraped.get('contact_name'):
-                contact_fields['full_name'] = scraped['contact_name']
-            if contact_email:
-                contact_fields['email'] = contact_email
-            if scraped.get('contact_phone'):
-                contact_fields['phone'] = scraped['contact_phone']
-            if scraped.get('linkedin_links'):
-                contact_fields['linkedin_url'] = scraped['linkedin_links'][0]
-            if scraped.get('url'):
-                contact_fields['website_url'] = scraped['url']
-            if scraped.get('role_title'):
-                contact_fields['role_title'] = scraped['role_title']
-            if scraped.get('organization'):
-                contact_fields['organization'] = scraped['organization']
-            if podcast_name:
-                contact_fields['notes'] = f'Source podcast: {podcast_name}'
-            if persona_record_id:
-                contact_fields['persona_id'] = persona_record_id
-            contact_record = at.create_contact(contact_fields)
-            if contact_record:
-                logger.info(
-                    f"[APIFY] [{idx}] Contact saved — "
-                    f"name={contact_fields.get('full_name', '(no name)')} "
-                    f"email={contact_email or '(no email)'}"
-                )
-            else:
-                logger.warning(
-                    f"[APIFY] [{idx}] Failed to save contact for '{podcast_name}'"
-                )
-    else:
-        logger.info(f"[APIFY] [{idx}] No contact info available — skipping Contacts table")
 
-    # Step 7b: Build Airtable lead payload (Conferences table)
+    # Step 7: Build Airtable podcast payload
     podcast_url = scraped.get('url', '')
     if podcast_url and not podcast_url.startswith('http'):
         podcast_url = f'https://{podcast_url}'
 
-    lead_payload = {
-        'Conference Name': podcast_name,
+    host_name = scraped.get('contact_name', '')
+
+    podcast_payload = {
+        'Podcast Name': podcast_name,
         'Date Found': date.today().isoformat(),
         'Lead Triage': triage,
         'Match Score': match_score,
-        'Pay Estimate': score_result.get('pay_estimate', ''),
-        'Conference URL': podcast_url,
-        'Suggested Talk': best_topic,
+        'Podcast URL': podcast_url,
+        'Best Topic': best_topic,
         'The Hook': hook,
         'CTA': cta,
         'Lead Status': 'New',
         'speaker_id': speaker_id,
         'Verification Status': verification['status'],
         'Verification Notes': verification.get('notes', ''),
-        'Type': 'Podcast',
+        'Data Source': 'Apple Podcasts',
     }
-    if scraped.get('contact_name'):
-        lead_payload['Contact Name'] = scraped['contact_name']
+    if host_name:
+        podcast_payload['Host Name'] = host_name
     if contact_email:
-        lead_payload['Contact Email'] = contact_email
+        podcast_payload['Contact Email'] = contact_email
     if scraped.get('linkedin_links'):
-        lead_payload['Contact LinkedIn'] = scraped['linkedin_links'][0]
+        podcast_payload['Contact LinkedIn'] = scraped['linkedin_links'][0]
     if scraped.get('guest_form_url'):
-        lead_payload['Guest Form URL'] = scraped['guest_form_url']
+        podcast_payload['Booking URL'] = scraped['guest_form_url']
     if persona_record_id:
-        lead_payload['persona_id'] = persona_record_id
+        podcast_payload['persona_id'] = persona_record_id
 
-    # Step 8: Push lead to Airtable Conferences table
-    push_result = at.push_lead(lead_payload)
+    # Step 8: Push to Airtable Podcasts table
+    push_result = at.push_podcast(podcast_payload)
     if push_result:
         local['pushed'] += 1
         logger.info(
-            f"[APIFY] [{idx}] PUSHED to Airtable: '{podcast_name}' "
+            f"[APIFY] [{idx}] PUSHED to Podcasts table: '{podcast_name}' "
             f"(id={push_result.get('id')})"
         )
     else:
@@ -736,7 +694,7 @@ def _process_and_save_leads(
         base_id=settings.AIRTABLE_BASE_ID,
         leads_table=settings.LEADS_TABLE,
         speakers_table=settings.SPEAKERS_TABLE,
-        contacts_table='Contacts',
+        podcasts_table=settings.PODCASTS_TABLE,
     )
 
     summary = {
