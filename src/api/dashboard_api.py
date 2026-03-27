@@ -10,11 +10,14 @@ import os
 import sys
 import threading
 import uuid
+
+import bcrypt
 from contextlib import asynccontextmanager
 from datetime import date
 from pathlib import Path
 from typing import List, Optional
 
+import bcrypt
 import requests as http_requests
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
@@ -154,23 +157,82 @@ def _check_and_reset_plan(speaker_id: str) -> Optional[tuple]:
         return None
 
 
-def _run_scout_for_speaker(speaker_id: str, profile_path: str, persona_record_id: str = ''):
+def _rebuild_profile_from_airtable(speaker_id: str, profile_path: str, persona_record_id: str = '') -> str:
+    """Always rebuild the profile from Airtable + Claude cleaning, then save to disk.
+
+    This mirrors the registration flow exactly so manual reruns get the same
+    rich profile (topics, keywords, bio phrases, Claude-normalised fields) that
+    the initial scout used — regardless of whether the file still exists on the
+    ephemeral Railway filesystem.
+
+    Returns the (possibly updated) profile_path.
+    """
+    from src.api.profile_utils import build_profile_from_fields, save_profile
+    try:
+        at = get_airtable()
+        speaker = at.get_speaker(speaker_id)
+        # Prefer the specific persona; fall back to first persona for the speaker
+        if persona_record_id:
+            persona = at.get_persona_by_id(persona_record_id)
+        else:
+            persona = at.get_persona(speaker_id)
+
+        if not speaker and not persona:
+            logger.warning(f"[SCOUT] No Airtable data for {speaker_id} — using existing profile file if present")
+            return profile_path
+
+        fields = {
+            **(speaker.get('fields', {}) if speaker else {}),
+            **(persona.get('fields', {}) if persona else {}),
+        }
+        profile = build_profile_from_fields(fields)
+        logger.info(f"[SCOUT] Built profile from Airtable for {speaker_id} | topics={len(profile.get('topics', []))} industries={len(profile.get('target_industries', []))}")
+
+        # Apply the same Claude AI cleaning that registration uses
+        profile = _clean_profile_with_ai(profile)
+        logger.info(f"[SCOUT] Claude-cleaned profile for {speaker_id}")
+
+        profile_path = save_profile(speaker_id, profile, persona_record_id)
+        logger.info(f"[SCOUT] Profile saved → {profile_path}")
+    except Exception as e:
+        logger.error(f"[SCOUT] Profile rebuild failed for {speaker_id}: {e}", exc_info=True)
+        # Fall back to whatever file is on disk (may not exist on Railway after redeploy)
+    return profile_path
+
+
+def _run_scout_for_speaker(
+    speaker_id: str,
+    profile_path: str,
+    persona_record_id: str = '',
+    max_leads_per_run: Optional[int] = None,
+):
     """Run scout pipeline for a single speaker/persona.
 
     persona_record_id: Airtable record ID of the Speaker_Persona row to update
     scout_status on. If omitted, falls back to the first persona for the speaker.
+    max_leads_per_run: When provided by the caller (manual trigger), skip the
+    internal quota check. When None (cron), run the internal quota check.
     """
     try:
+        logger.info(f"[SCOUT] Thread started for {speaker_id} | profile={profile_path} | persona={persona_record_id}")
         from src.agent.scout import run_scout
-        # Ensure profile exists (rebuild from Airtable if container was redeployed)
-        profile_path = _ensure_profile_exists(speaker_id, profile_path)
+        # Always rebuild profile from Airtable + Claude cleaning so the scout
+        # gets a rich, up-to-date profile even after a Railway redeploy wipes
+        # the ephemeral filesystem.
+        profile_path = _rebuild_profile_from_airtable(speaker_id, profile_path, persona_record_id)
+        logger.info(f"[SCOUT] Profile ready: {profile_path} (exists={Path(profile_path).exists()})")
 
-        # Check plan quota (weekly reset included)
-        plan = _check_and_reset_plan(speaker_id)
-        if plan is None:
-            logger.info(f"[SCOUT] Skipping {speaker_id}: weekly quota exhausted or no plan")
-            return {'skipped': 'quota_exhausted'}
-        record, _, scouts_used, max_leads_per_run = plan
+        record = None
+        scouts_used = 0
+        if max_leads_per_run is None:
+            # Called from cron — do the full quota check here
+            plan = _check_and_reset_plan(speaker_id)
+            if plan is None:
+                logger.info(f"[SCOUT] Skipping {speaker_id}: weekly quota exhausted or no plan")
+                return {'skipped': 'quota_exhausted'}
+            record, _, scouts_used, max_leads_per_run = plan
+        else:
+            logger.info(f"[SCOUT] Quota pre-checked by caller — max_leads_per_run={max_leads_per_run}")
 
         at = get_airtable()
         # Resolve which persona row to stamp scout_status on
@@ -205,17 +267,285 @@ def _run_scout_for_speaker(speaker_id: str, profile_path: str, persona_record_id
         )
 
         # Increment scouts_used in Airtable
-        new_count = scouts_used + 1
-        update_result = at.update_speaker(record['id'], {'scouts_used': new_count})
-        if update_result:
-            logger.info(f"[SCOUT] scouts_used updated to {new_count} for {speaker_id}")
+        if record:
+            new_count = scouts_used + 1
+            update_result = at.update_speaker(record['id'], {'scouts_used': new_count})
+            if update_result:
+                logger.info(f"[SCOUT] scouts_used updated to {new_count} for {speaker_id}")
+            else:
+                logger.warning(f"[SCOUT] Failed to update scouts_used for {speaker_id} — check Airtable field name/type")
         else:
-            logger.warning(f"[SCOUT] Failed to update scouts_used for {speaker_id} — check Airtable field name/type")
+            logger.warning(f"[SCOUT] No speaker record — skipping scouts_used increment for {speaker_id}")
 
         return summary
     except Exception as e:
         logger.error(f"[SCOUT] Failed for {speaker_id}: {e}", exc_info=True)
         return {'error': str(e)}
+
+
+def _run_podcast_scout_for_speaker(speaker_id: str, profile_path: str, persona_record_id: str = ''):
+    """Run podcast scout pipeline (PodcastIndex/iTunes/ListenNotes) for a single speaker."""
+    try:
+        from src.agent.podcast_scout import run_podcast_scout
+        profile_path = _ensure_profile_exists(speaker_id, profile_path)
+        logger.info(f"[PODCAST] Starting podcast scout for {speaker_id}")
+        summary = run_podcast_scout(
+            profile_path=profile_path,
+            speaker_id=speaker_id,
+            persona_record_id=persona_record_id,
+        )
+        logger.info(
+            f"[PODCAST] Complete for {speaker_id}: "
+            f"searched={summary.get('total_found', 0)} "
+            f"scored={summary.get('scored', 0)} "
+            f"pushed={summary.get('pushed', 0)}"
+        )
+        return summary
+    except Exception as e:
+        logger.error(f"[PODCAST] Failed for {speaker_id}: {e}", exc_info=True)
+        return {'error': str(e)}
+
+
+# ── Pitch Regeneration Workers ─────────────────────────────────────────────
+
+def _regen_conf_pitches_worker(
+    speaker_id: str,
+    profile_path: str,
+    triage_filter: str = '',
+    force: bool = False,
+    max_workers: int = 10,
+):
+    """Background worker: regenerate hooks + emails for all conference leads of a speaker.
+
+    Processes up to max_workers leads in parallel via ThreadPoolExecutor.
+    force=False skips leads that already have a hook (safe reruns after partial failures).
+    """
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    from src.agent.pitch import generate_conf_regen_single_shot
+    from src.agent.scout import load_profile
+
+    try:
+        settings = Settings()
+        profile_path = _rebuild_profile_from_airtable(speaker_id, profile_path)
+        profile = load_profile(profile_path)
+
+        at = get_airtable()
+        records = at.get_leads(speaker_id=speaker_id, triage=triage_filter)
+        logger.info(
+            f"[REGEN] {len(records)} conference leads fetched for speaker={speaker_id} "
+            f"(force={force}, workers={max_workers})"
+        )
+
+        # Pre-filter: skip records missing required fields or already done (if not force)
+        to_process = []
+        skipped = 0
+        for rec in records:
+            fields = rec.get('fields', {})
+            conf_name = fields.get('Conference Name', '')
+            best_topic = fields.get('Suggested Talk', '')
+            if not conf_name or not best_topic:
+                skipped += 1
+                continue
+            if not force and fields.get('The Hook', '').strip():
+                skipped += 1
+                logger.info(f"[REGEN] Skipping '{conf_name}' — hook exists (use force=true to overwrite)")
+                continue
+            to_process.append(rec)
+
+        logger.info(f"[REGEN] {len(to_process)} to process, {skipped} skipped")
+
+        def _process_conf_lead(rec: dict) -> tuple:
+            """Process a single conference lead — returns (conf_name, success: bool)."""
+            fields = rec.get('fields', {})
+            record_id = rec['id']
+            conf_name = fields.get('Conference Name', '')
+            best_topic = fields.get('Suggested Talk', '')
+
+            scraped = {
+                'title': conf_name,
+                'description': fields.get('Description', ''),
+                'full_text': fields.get('Description', ''),
+                'url': fields.get('Conference URL', ''),
+                'location': fields.get('Location', ''),
+                'contact_name': fields.get('Contact Name', ''),
+                'host_name': fields.get('Host Name', ''),
+            }
+            lead = {
+                'conference_name': conf_name,
+                'event_type': fields.get('Type', 'Conference'),
+                'description': fields.get('Description', ''),
+                'audience': fields.get('Audience', ''),
+                'location': fields.get('Location', ''),
+                'event_date': fields.get('Event Date', ''),
+                'url': fields.get('Conference URL', ''),
+                'best_topic': best_topic,
+                'contact_name': fields.get('Contact Name', ''),
+                'contact_linkedin': fields.get('Contact LinkedIn', ''),
+                'contact_bio': fields.get('Contact Bio', ''),
+            }
+
+            result = generate_conf_regen_single_shot(
+                profile=profile,
+                scraped=scraped,
+                lead=lead,
+                best_topic=best_topic,
+                api_key=settings.CLAUDE_API_KEY,
+                model=settings.CLAUDE_MODEL,
+            )
+            at.update_lead(record_id, {
+                'The Hook': result.get('hook', ''),
+                'CTA': result.get('cta', ''),
+                'Email Subject': result.get('email_subject', ''),
+                'Email Draft': result.get('email_body', ''),
+            })
+            return conf_name, True
+
+        updated = 0
+        failed = 0
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = {executor.submit(_process_conf_lead, rec): rec for rec in to_process}
+            for future in as_completed(futures):
+                rec = futures[future]
+                conf_name = rec.get('fields', {}).get('Conference Name', rec['id'])
+                try:
+                    _, ok = future.result()
+                    updated += 1
+                    logger.info(f"[REGEN] ✓ '{conf_name}'")
+                except Exception as e:
+                    failed += 1
+                    logger.error(f"[REGEN] ✗ '{conf_name}': {e}")
+
+        logger.info(
+            f"[REGEN] Conferences done — {updated} updated, {skipped} skipped, "
+            f"{failed} failed (speaker={speaker_id})"
+        )
+    except Exception as e:
+        logger.error(f"[REGEN] Conference worker failed for speaker={speaker_id}: {e}", exc_info=True)
+
+
+def _regen_podcast_pitches_worker(
+    speaker_id: str,
+    profile_path: str,
+    triage_filter: str = '',
+    force: bool = False,
+    max_workers: int = 5,
+):
+    """Background worker: regenerate hooks for all podcast leads of a speaker.
+
+    Processes up to max_workers leads in parallel via ThreadPoolExecutor.
+    force=False skips leads that already have a hook (safe reruns after partial failures).
+    """
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    from src.agent.podcast_scout import _generate_podcast_hook
+    from src.agent.scout import load_profile
+
+    try:
+        settings = Settings()
+        profile_path = _rebuild_profile_from_airtable(speaker_id, profile_path)
+        profile = load_profile(profile_path)
+
+        at = get_airtable()
+        records = at.get_podcasts(speaker_id=speaker_id, triage=triage_filter)
+        logger.info(
+            f"[REGEN] {len(records)} podcast leads fetched for speaker={speaker_id} "
+            f"(force={force}, workers={max_workers})"
+        )
+
+        # Pre-filter
+        to_process = []
+        skipped = 0
+        for rec in records:
+            fields = rec.get('fields', {})
+            podcast_name = fields.get('Podcast Name', '')
+            best_topic = fields.get('Best Topic', '')
+            if not podcast_name or not best_topic:
+                skipped += 1
+                continue
+            if not force and fields.get('The Hook', '').strip():
+                skipped += 1
+                logger.info(f"[REGEN] Skipping '{podcast_name}' — hook exists (use force=true to overwrite)")
+                continue
+            to_process.append(rec)
+
+        logger.info(f"[REGEN] {len(to_process)} to process, {skipped} skipped")
+
+        def _process_podcast_lead(rec: dict) -> tuple:
+            """Process a single podcast lead — returns (podcast_name, success: bool)."""
+            fields = rec.get('fields', {})
+            record_id = rec['id']
+            podcast_name = fields.get('Podcast Name', '')
+            best_topic = fields.get('Best Topic', '')
+
+            podcast = {
+                'podcast_name': podcast_name,
+                'host_name': fields.get('Host Name', ''),
+                'description': fields.get('Description', ''),
+                'website_url': fields.get('Podcast URL', ''),
+                'contact_linkedin': fields.get('Contact LinkedIn', ''),
+                'contact_bio': fields.get('Contact Bio', ''),
+            }
+            pitch = _generate_podcast_hook(
+                profile=profile,
+                podcast=podcast,
+                best_topic=best_topic,
+                api_key=settings.CLAUDE_API_KEY,
+                model=settings.CLAUDE_MODEL,
+            )
+            at.update_podcast(record_id, {
+                'The Hook': pitch.get('hook', ''),
+                'CTA': pitch.get('cta', ''),
+            })
+            return podcast_name, True
+
+        updated = 0
+        failed = 0
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = {executor.submit(_process_podcast_lead, rec): rec for rec in to_process}
+            for future in as_completed(futures):
+                rec = futures[future]
+                podcast_name = rec.get('fields', {}).get('Podcast Name', rec['id'])
+                try:
+                    _, ok = future.result()
+                    updated += 1
+                    logger.info(f"[REGEN] ✓ '{podcast_name}'")
+                except Exception as e:
+                    failed += 1
+                    logger.error(f"[REGEN] ✗ '{podcast_name}': {e}")
+
+        logger.info(
+            f"[REGEN] Podcasts done — {updated} updated, {skipped} skipped, "
+            f"{failed} failed (speaker={speaker_id})"
+        )
+    except Exception as e:
+        logger.error(f"[REGEN] Podcast worker failed for speaker={speaker_id}: {e}", exc_info=True)
+
+
+def _run_apify_scraper_for_speaker(speaker_id: str, profile_path: str, persona_record_id: str = ''):
+    """Run the Apify podcast directory scraper for a single speaker."""
+    try:
+        from src.api.podcast_scraper import run_apify_podcast_scraper
+        profile_path = _ensure_profile_exists(speaker_id, profile_path)
+        logger.info(f"[APIFY] Starting Apify podcast scraper for {speaker_id}")
+        with open(profile_path) as f:
+            profile = json.load(f)
+        run_apify_podcast_scraper(speaker_id, profile, persona_record_id)
+        logger.info(f"[APIFY] Apify podcast scraper finished for {speaker_id}")
+    except Exception as e:
+        logger.error(f"[APIFY] Scraper failed for {speaker_id}: {e}", exc_info=True)
+
+
+def _run_spotify_scraper_for_speaker(speaker_id: str, profile_path: str, persona_record_id: str = ''):
+    """Run the Spotify podcast scraper for a single speaker."""
+    try:
+        from src.api.spotify_podcast_scraper import run_spotify_podcast_scraper
+        profile_path = _ensure_profile_exists(speaker_id, profile_path)
+        logger.info(f"[SPOTIFY] Starting Spotify podcast scraper for {speaker_id}")
+        with open(profile_path) as f:
+            profile = json.load(f)
+        run_spotify_podcast_scraper(speaker_id, profile, persona_record_id)
+        logger.info(f"[SPOTIFY] Spotify podcast scraper finished for {speaker_id}")
+    except Exception as e:
+        logger.error(f"[SPOTIFY] Scraper failed for {speaker_id}: {e}", exc_info=True)
 
 
 def _run_daily_scout():
@@ -228,6 +558,7 @@ def _run_daily_scout():
             leads_table=settings.LEADS_TABLE,
             speakers_table=settings.SPEAKERS_TABLE,
             persona_table=settings.PERSONA_TABLE,
+            podcasts_table=settings.PODCASTS_TABLE,
         )
         active_speakers = at.list_active_personas()
         if not active_speakers:
@@ -247,6 +578,9 @@ def _run_daily_scout():
                 continue
             profile_path = f"config/speaker_profiles/{sid}_{persona_record_id}.json"
             _run_scout_for_speaker(sid, profile_path, persona_record_id)
+
+            if settings.ENABLE_PODCAST_SCOUT:
+                _run_podcast_scout_for_speaker(sid, profile_path, persona_record_id)
 
     except Exception as e:
         logger.error(f"[CRON] Daily scout failed: {e}", exc_info=True)
@@ -328,6 +662,7 @@ def get_airtable() -> AirtableAPI:
             leads_table=_settings.LEADS_TABLE,
             speakers_table=_settings.SPEAKERS_TABLE,
             persona_table=_settings.PERSONA_TABLE,
+            podcasts_table=_settings.PODCASTS_TABLE,
         )
     return _airtable
 
@@ -381,6 +716,8 @@ class SpeakerUpdate(BaseModel):
 class SpeakerRegistration(BaseModel):
     full_name: str
     email: str
+    password: Optional[str] = None
+    send_welcome_email: Optional[bool] = True
     tagline: Optional[str] = None
     bio: Optional[str] = None
     topics: Optional[List[SpeakerTopic]] = None
@@ -397,7 +734,6 @@ class SpeakerRegistration(BaseModel):
     conference_tier: Optional[str] = None
     zip_code: Optional[str] = None
     attachments: Optional[List[EmailAttachment]] = None
-    # persona_name: Optional[str] = None
 
 
 # ── Health ──────────────────────────────────────────────────
@@ -410,10 +746,12 @@ def health_check():
 
 class SendEmailRequest(BaseModel):
     emailFrom: Optional[str] = None
+    from_name: Optional[str] = None       # sender display name, e.g. "SpeakerAgent.ai"
     to: List[str]
     subject: str
     content: str
     content_type: Optional[str] = "text/html"
+    text: Optional[str] = None            # plain-text fallback for spam filter compliance
     attachments: Optional[List[EmailAttachment]] = None
 
 
@@ -425,14 +763,20 @@ def send_email(body: SendEmailRequest, _: None = Depends(verify_api_key)):
         raise HTTPException(status_code=503, detail="SENDGRID_API_KEY not configured")
 
     email_from = os.getenv('EMAIL_FROM', 'tony@speakeragent.ai')
-    # email_from = body.emailFrom if body.emailFrom else default_from
-    # email_from =  default_from
+    sender_name = body.from_name or os.getenv('EMAIL_FROM_NAME', 'SpeakerAgent.ai')
     logger.info(f"Preparing to send email from {email_from} to {body.to}")
+
+    # Build content array — SendGrid requires text/plain before text/html
+    content_parts = []
+    if body.text:
+        content_parts.append({'type': 'text/plain', 'value': body.text})
+    content_parts.append({'type': body.content_type, 'value': body.content})
+
     payload = {
         'personalizations': [{'to': [{'email': addr} for addr in body.to]}],
-        'from': {'email': email_from},
+        'from': {'email': email_from, 'name': sender_name},
         'subject': body.subject,
-        'content': [{'type': body.content_type, 'value': body.content}],
+        'content': content_parts,
     }
 
     if body.attachments:
@@ -525,9 +869,10 @@ def update_lead_status(lead_id: str, body: StatusUpdate, _: None = Depends(verif
         raise HTTPException(status_code=500, detail="Failed to update lead")
 
     if body.status == 'Contacted':
+        email_from = os.getenv('EMAIL_FROM', 'tony@speakeragent.ai')
         threading.Thread(
             target=_send_outreach_email,
-            args=(at, lead_id, result.get('fields', {})),
+            args=(email_from, at, lead_id, result.get('fields', {})),
             daemon=True,
         ).start()
 
@@ -600,7 +945,7 @@ def trigger_scout(
         plan_info = _check_and_reset_plan(speaker_id)
         if plan_info is None:
             raise HTTPException(status_code=429, detail="Scout quota exhausted for this billing period")
-        _, max_scout_runs, scouts_used, _ = plan_info
+        _, max_scout_runs, scouts_used, max_leads_per_run = plan_info
         remaining = max_scout_runs - scouts_used
         if remaining <= 0:
             raise HTTPException(
@@ -608,9 +953,9 @@ def trigger_scout(
                 detail=f"Scout quota exhausted ({scouts_used}/{max_scout_runs} runs used). Resets weekly.",
             )
 
-        # Resolve profile path: per-persona file if persona_id provided, else default
+        # Resolve profile path: per-persona file if persona_id provided, else look up default persona
+        at = get_airtable()
         if persona_id:
-            at = get_airtable()
             persona = at.get_persona_by_id(persona_id)
             if not persona:
                 raise HTTPException(status_code=404, detail="Persona not found")
@@ -618,14 +963,48 @@ def trigger_scout(
                 raise HTTPException(status_code=403, detail="Persona does not belong to this speaker")
             profile_path = f"config/speaker_profiles/{speaker_id}_{persona_id}.json"
         else:
-            profile_path = f"config/speaker_profiles/{speaker_id}.json"
+            # Look up the speaker's default persona to get the correct profile path
+            # (profiles are saved as {speaker_id}_{persona_record_id}.json)
+            persona = at.get_persona(speaker_id)
+            if persona:
+                persona_id = persona['id']
+                profile_path = f"config/speaker_profiles/{speaker_id}_{persona_id}.json"
+                logger.info(f"[SCOUT] Resolved default persona {persona_id} for {speaker_id}")
+            else:
+                logger.warning(f"[SCOUT] No persona found for {speaker_id}, using fallback profile path")
+                profile_path = f"config/speaker_profiles/{speaker_id}.json"
 
+        logger.info(f"[SCOUT] Manual trigger: speaker={speaker_id} persona={persona_id} profile={profile_path} max_leads={max_leads_per_run}")
         thread = threading.Thread(
             target=_run_scout_for_speaker,
             args=(speaker_id, profile_path, persona_id or ''),
+            kwargs={'max_leads_per_run': max_leads_per_run},
             daemon=True,
         )
         thread.start()
+
+        # Run both podcast sources in parallel alongside the conference scout
+        podcast_thread = threading.Thread(
+            target=_run_podcast_scout_for_speaker,
+            args=(speaker_id, profile_path),
+            daemon=True,
+        )
+        podcast_thread.start()
+
+        apify_thread = threading.Thread(
+            target=_run_apify_scraper_for_speaker,
+            args=(speaker_id, profile_path, persona_id or ''),
+            daemon=True,
+        )
+        apify_thread.start()
+
+        spotify_thread = threading.Thread(
+            target=_run_spotify_scraper_for_speaker,
+            args=(speaker_id, profile_path, persona_id or ''),
+            daemon=True,
+        )
+        spotify_thread.start()
+
         return {
             "status": "started",
             "speaker_id": speaker_id,
@@ -636,6 +1015,141 @@ def trigger_scout(
         thread = threading.Thread(target=_run_daily_scout, daemon=True)
         thread.start()
         return {"status": "started", "message": "Scout running for all active speakers"}
+
+
+@app.post("/api/speaker/{speaker_id}/regenerate-pitches")
+def regenerate_pitches(
+    speaker_id: str,
+    triage: Optional[str] = Query(None, description="Filter by triage: GREEN, YELLOW, RED. Omit for all."),
+    _: None = Depends(verify_api_key),
+):
+    """Regenerate The Hook, Email Subject, and Email Draft for all existing leads
+    belonging to a speaker. Runs in background — returns immediately.
+
+    Optionally filter by triage (GREEN/YELLOW/RED). Skips RED leads by default
+    unless explicitly requested.
+    """
+    at = get_airtable()
+
+    persona = at.get_persona(speaker_id)
+    if not persona:
+        raise HTTPException(status_code=404, detail="Speaker not found")
+    persona_id = persona['id']
+    profile_path = f"config/speaker_profiles/{speaker_id}_{persona_id}.json"
+
+    thread = threading.Thread(
+        target=_run_regenerate_pitches,
+        args=(speaker_id, profile_path, triage),
+        daemon=True,
+    )
+    thread.start()
+    return {
+        "status": "started",
+        "speaker_id": speaker_id,
+        "triage_filter": triage or "all",
+        "message": "Pitch regeneration running in background.",
+    }
+
+
+def _run_regenerate_pitches(speaker_id: str, profile_path: str, triage_filter: Optional[str]):
+    """Background worker: re-generate hooks + emails for all leads of a speaker."""
+    from src.agent.pitch import generate_hook
+    from src.agent.email_writer import generate_outreach_email
+    from src.agent.scout import load_profile, _guess_audience_label
+    from src.agent.scraper import scrape_page
+
+    settings = Settings()
+    at = get_airtable()
+
+    try:
+        profile_path = _rebuild_profile_from_airtable(speaker_id, profile_path)
+        profile = load_profile(profile_path)
+    except Exception as e:
+        logger.error(f"[REGEN] Could not load profile {profile_path}: {e}")
+        return
+
+    leads = at.get_leads(speaker_id=speaker_id, triage=triage_filter or '')
+    logger.info(f"[REGEN] {len(leads)} leads to regenerate for speaker={speaker_id}")
+
+    updated = 0
+    skipped = 0
+
+    for record in leads:
+        record_id = record['id']
+        fields = record.get('fields', {})
+        conf_name = fields.get('Conference Name', '')
+        url = fields.get('Conference URL', '')
+        best_topic = fields.get('Suggested Talk', '')
+        lead_triage = fields.get('Lead Triage', '')
+
+        if not triage_filter and lead_triage == 'RED':
+            skipped += 1
+            continue
+
+        if not conf_name:
+            skipped += 1
+            continue
+
+        scraped = None
+        if url:
+            try:
+                scraped = scrape_page(url)
+            except Exception:
+                pass
+
+        if not scraped:
+            scraped = {
+                'title': conf_name,
+                'description': '',
+                'full_text': '',
+                'location': fields.get('Event Location', ''),
+                'event_date_raw': '',
+            }
+        elif not scraped.get('title'):
+            # Scrape succeeded but returned empty title — use the stored name
+            scraped['title'] = conf_name
+
+        try:
+            pitch_result = generate_hook(
+                profile=profile,
+                scraped=scraped,
+                best_topic=best_topic,
+                api_key=settings.CLAUDE_API_KEY,
+                model=settings.CLAUDE_MODEL,
+            )
+            hook = pitch_result.get('hook', '')
+            cta = pitch_result.get('cta', '')
+
+            email_result = generate_outreach_email(
+                profile=profile,
+                lead={
+                    'conference_name': conf_name,
+                    'event_type': fields.get('Type', 'Conference'),
+                    'description': scraped.get('description', ''),
+                    'audience': _guess_audience_label(scraped),
+                    'location': scraped.get('location', fields.get('Event Location', '')),
+                    'event_date': scraped.get('event_date_raw', ''),
+                    'url': url,
+                    'best_topic': best_topic,
+                },
+                api_key=settings.CLAUDE_API_KEY,
+                model=settings.CLAUDE_MODEL,
+            )
+
+            at.update_lead(record_id, {
+                'The Hook': hook,
+                'CTA': cta,
+                'Email Subject': email_result.get('email_subject', ''),
+                'Email Draft': email_result.get('email_body', ''),
+            })
+            updated += 1
+            logger.info(f"[REGEN] Updated lead '{conf_name}' ({record_id})")
+
+        except Exception as e:
+            logger.error(f"[REGEN] Failed for lead '{conf_name}' ({record_id}): {e}")
+            skipped += 1
+
+    logger.info(f"[REGEN] Done — {updated} updated, {skipped} skipped for speaker={speaker_id}")
 
 
 @app.get("/api/scout/status/{speaker_id}")
@@ -676,19 +1190,174 @@ def get_personas_by_email(email: str, _: None = Depends(verify_api_key)):
     return {"email": email, "personas": personas, "count": len(personas)}
 
 
+# ── Podcast Scout ──────────────────────────────────────────
+
+@app.post("/api/podcast-scout/run")
+def trigger_podcast_scout(
+    speaker_id: str = Query(...),
+    persona_id: Optional[str] = Query(None),
+    _: None = Depends(verify_api_key),
+):
+    """Manually trigger a podcast scout run for a speaker."""
+    if persona_id:
+        profile_path = f"config/speaker_profiles/{speaker_id}_{persona_id}.json"
+    else:
+        # Look up the speaker's first persona to build the correct profile path
+        at = get_airtable()
+        persona = at.get_persona(speaker_id)
+        pid = persona['id'] if persona else ''
+        profile_path = (
+            f"config/speaker_profiles/{speaker_id}_{pid}.json"
+            if pid else f"config/speaker_profiles/{speaker_id}.json"
+        )
+    thread = threading.Thread(
+        target=_run_podcast_scout_for_speaker,
+        args=(speaker_id, profile_path),
+        daemon=True,
+    )
+    thread.start()
+    return {"status": "started", "speaker_id": speaker_id, "persona_id": persona_id}
+
+
+@app.post("/api/speaker/{speaker_id}/regenerate-pitches")
+def regenerate_conf_pitches(
+    speaker_id: str,
+    triage: Optional[str] = Query(None, description="GREEN, YELLOW, RED — omit for all"),
+    force: bool = Query(False, description="If false, skips leads that already have a hook"),
+    _: None = Depends(verify_api_key),
+):
+    """Regenerate hooks + email drafts for all existing conference leads for a speaker.
+    Runs in parallel (5 leads at a time). Returns immediately — watch Railway logs for [REGEN] progress.
+    """
+    at = get_airtable()
+    persona = at.get_persona(speaker_id)
+    pid = persona['id'] if persona else ''
+    profile_path = (
+        f"config/speaker_profiles/{speaker_id}_{pid}.json"
+        if pid else f"config/speaker_profiles/{speaker_id}.json"
+    )
+    thread = threading.Thread(
+        target=_regen_conf_pitches_worker,
+        args=(speaker_id, profile_path, triage or '', force),
+        daemon=True,
+    )
+    thread.start()
+    return {
+        "status": "started",
+        "speaker_id": speaker_id,
+        "triage_filter": triage or "all",
+        "force": force,
+        "message": "Conference pitch regeneration running in background (10 parallel).",
+    }
+
+
+@app.post("/api/speaker/{speaker_id}/regenerate-podcast-pitches")
+def regenerate_podcast_pitches(
+    speaker_id: str,
+    triage: Optional[str] = Query(None, description="GREEN, YELLOW, RED — omit for all"),
+    force: bool = Query(False, description="If false, skips leads that already have a hook"),
+    _: None = Depends(verify_api_key),
+):
+    """Regenerate hooks for all existing podcast leads for a speaker.
+    Runs in parallel (5 leads at a time). Returns immediately — watch Railway logs for [REGEN] progress.
+    """
+    at = get_airtable()
+    persona = at.get_persona(speaker_id)
+    pid = persona['id'] if persona else ''
+    profile_path = (
+        f"config/speaker_profiles/{speaker_id}_{pid}.json"
+        if pid else f"config/speaker_profiles/{speaker_id}.json"
+    )
+    thread = threading.Thread(
+        target=_regen_podcast_pitches_worker,
+        args=(speaker_id, profile_path, triage or '', force),
+        daemon=True,
+    )
+    thread.start()
+    return {
+        "status": "started",
+        "speaker_id": speaker_id,
+        "triage_filter": triage or "all",
+        "force": force,
+        "message": "Podcast pitch regeneration running in background (5 parallel).",
+    }
+
+
+@app.get("/api/podcasts")
+def list_podcasts(
+    speaker_id: str = Query(..., description="Speaker ID to filter by"),
+    status: Optional[str] = Query(None),
+    triage: Optional[str] = Query(None),
+    _: None = Depends(verify_api_key),
+):
+    """Get all podcast leads for a speaker, with optional filters."""
+    at = get_airtable()
+    records = at.get_podcasts(
+        speaker_id=speaker_id,
+        status=status or '',
+        triage=triage or '',
+    )
+    return {
+        "count": len(records),
+        "podcasts": [
+            {"id": r["id"], **r.get("fields", {})}
+            for r in records
+        ]
+    }
+
+
+@app.get("/api/podcasts/stats")
+def podcast_stats(speaker_id: str = Query(...), _: None = Depends(verify_api_key)):
+    """Aggregated podcast lead statistics for a speaker."""
+    at = get_airtable()
+    return at.get_podcast_stats(speaker_id)
+
+
+@app.get("/api/podcasts/{podcast_id}")
+def get_podcast(podcast_id: str, _: None = Depends(verify_api_key)):
+    """Get a single podcast lead by Airtable record ID."""
+    at = get_airtable()
+    record = at.get_podcast_by_id(podcast_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="Podcast not found")
+    return {"id": record["id"], **record.get("fields", {})}
+
+
+@app.put("/api/podcasts/{podcast_id}/status")
+def update_podcast_status(podcast_id: str, body: StatusUpdate, _: None = Depends(verify_api_key)):
+    """Update podcast lead status."""
+    valid = {'New', 'Contacted', 'Replied', 'Booked', 'Passed'}
+    if body.status not in valid:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid status. Must be one of: {', '.join(valid)}"
+        )
+    at = get_airtable()
+    result = at.update_podcast(podcast_id, {'Lead Status': body.status})
+    if not result:
+        raise HTTPException(status_code=500, detail="Failed to update podcast")
+    return {"id": result["id"], **result.get("fields", {})}
+
+
 # ── Email ──────────────────────────────────────────────────
 
 def _send_welcome_email(emailTo: str, full_name: str, speaker_id: str, attachments: Optional[List[EmailAttachment]] = None):
     """Send a welcome email to a newly registered speaker."""
     frontend_url = os.getenv('FRONTEND_URL', 'https://frontend-production-4a8a.up.railway.app')
+    forgot_password_url = f"{frontend_url}/forgot-password"
 
     html_content = f'''
 <div style="font-family:Arial,sans-serif;font-size:15px;line-height:1.7;color:#1a1a1a;max-width:600px;">
   <h2 style="color:#1e40af;margin-bottom:8px;">Welcome to SpeakerAgent.AI, {full_name}!</h2>
   <p style="margin:0 0 16px 0;">We're thrilled to have you on board. Your profile is all set up and our AI Scout is already being configured to find speaking engagements that match your expertise.</p>
+  <div style="background:#f0f4ff;border:1px solid #c7d7f8;border-radius:8px;padding:16px 20px;margin:0 0 24px 0;">
+    <p style="margin:0 0 8px 0;font-weight:bold;color:#1e40af;">Getting Started</p>
+    <p style="margin:0 0 4px 0;">Your login email is: <strong>{emailTo}</strong></p>
+    <p style="margin:0;">To set up your password and access your dashboard, <a href="{forgot_password_url}" style="color:#1e40af;font-weight:bold;">click here to create your password</a>.</p>
+  </div>
   <p style="margin:0 0 24px 0;">You'll start seeing curated leads in your dashboard soon — conferences, podcasts, and corporate events tailored specifically to your topics and industry.</p>
   <p style="margin:0 0 24px 0;">
-    <a href="{frontend_url}" style="background:#1e40af;color:#fff;padding:12px 24px;border-radius:6px;text-decoration:none;font-weight:bold;">Go to Your Dashboard</a>
+    <a href="{forgot_password_url}" style="background:#1e40af;color:#fff;padding:12px 24px;border-radius:6px;text-decoration:none;font-weight:bold;">Set Up Your Password</a>
   </p>
   <p style="margin:0 0 4px 0;">Warm regards,</p>
   <p style="margin:0;font-weight:bold;">The SpeakerAgent.AI Team</p>
@@ -873,6 +1542,11 @@ def register_speaker(body: SpeakerRegistration):
     short_uuid = uuid.uuid4().hex[:8]
     speaker_id = f"{name_slug}_{short_uuid}"
 
+    # Hash password if provided
+    password_hash = ''
+    if body.password:
+        password_hash = bcrypt.hashpw(body.password.encode('utf-8'), bcrypt.gensalt()).decode('utf-8')
+
     # Create Speakers row — identity + billing only
     speaker_fields = {
         'speaker_id': speaker_id,
@@ -883,6 +1557,7 @@ def register_speaker(body: SpeakerRegistration):
         'scouts_reset_date': date.today().isoformat(),
         'status': 'active',
         'created_at': date.today().isoformat(),
+        'password_hash': password_hash,
     }
     record = at.create_speaker(speaker_fields)
     if not record:
@@ -922,12 +1597,13 @@ def register_speaker(body: SpeakerRegistration):
             daemon=True,
         ).start()
 
-    # Send welcome email with speaker_id (non-blocking)
-    threading.Thread(
-        target=_send_welcome_email,
-        args=(body.email, body.full_name, speaker_id, body.attachments),
-        daemon=True,
-    ).start()
+    # Send welcome email (non-blocking) — skip if caller handles it (e.g. frontend generates reset link)
+    if body.send_welcome_email is not False:
+        threading.Thread(
+            target=_send_welcome_email,
+            args=(body.email, body.full_name, speaker_id, body.attachments),
+            daemon=True,
+        ).start()
 
     # Create profile JSON and trigger first scout run (non-blocking)
     if persona_record:
@@ -1628,7 +2304,7 @@ def dashboard(
     type: Optional[str] = Query(None, description="Filter by lead type: Conference, Podcast, Corporate Events, Local Events, Other"),
     _: None = Depends(verify_api_key),
 ):
-    """Combined dashboard data: profile + stats + top leads."""
+    """Combined dashboard data: profile + stats + top leads. """
     at = get_airtable()
 
     # Resolve persona
@@ -1655,11 +2331,23 @@ def dashboard(
     if speaker:
         speaker_data = {"id": speaker["id"], **speaker.get("fields", {})}
 
+    # Podcast stats + top podcasts
+    podcast_stats_data = at.get_podcast_stats(speaker_id)
+    all_podcasts = at.get_podcasts(speaker_id=speaker_id)
+    sorted_podcasts = sorted(
+        all_podcasts,
+        key=lambda r: r.get('fields', {}).get('Match Score', 0),
+        reverse=True,
+    )
+    top_podcasts = [{"id": r["id"], **r.get("fields", {})} for r in sorted_podcasts[:5]]
+
     return {
         "speaker": speaker_data,
         "persona_id": resolved_persona_id,
         "stats": stats,
         "top_leads": top_leads,
+        "podcast_stats": podcast_stats_data,
+        "top_podcasts": top_podcasts,
     }
 
 
@@ -1690,14 +2378,66 @@ def admin_login(body: AdminLogin):
     return {"status": "ok"}
 
 
+class SpeakerLogin(BaseModel):
+    email: str
+    password: str
+
+
+@app.post("/api/auth/login")
+def speaker_login(body: SpeakerLogin):
+    """Verify speaker email + password. Returns speaker_id on success."""
+    at = get_airtable()
+    records = at.list_speakers_by_email(body.email)
+    if not records:
+        raise HTTPException(status_code=401, detail="Invalid email or password")
+    record = records[0]
+    fields = record.get('fields', {})
+    stored_hash = fields.get('password_hash', '')
+    if not stored_hash:
+        raise HTTPException(status_code=401, detail="No password set for this account")
+    try:
+        match = bcrypt.checkpw(body.password.encode('utf-8'), stored_hash.encode('utf-8'))
+    except Exception:
+        raise HTTPException(status_code=500, detail="Password verification error")
+    if not match:
+        raise HTTPException(status_code=401, detail="Invalid email or password")
+    return {
+        "status": "ok",
+        "speaker_id": fields.get('speaker_id'),
+        "full_name": fields.get('full_name'),
+        "email": fields.get('email'),
+    }
+
+
+class PasswordResetRequest(BaseModel):
+    password: str
+
+
+@app.post("/api/speaker/{speaker_id}/reset-password")
+def reset_speaker_password(speaker_id: str, body: PasswordResetRequest, _: None = Depends(verify_api_key)):
+    """Reset a speaker's password. Used by admin reset and forgot-password flows."""
+    if not body.password or len(body.password) < 6:
+        raise HTTPException(status_code=400, detail="Password must be at least 6 characters")
+    at = get_airtable()
+    record = at.get_speaker(speaker_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="Speaker not found")
+    record_id = record["id"]
+    password_hash = bcrypt.hashpw(body.password.encode('utf-8'), bcrypt.gensalt()).decode('utf-8')
+    result = at.update_speaker(record_id, {'password_hash': password_hash})
+    if not result:
+        raise HTTPException(status_code=500, detail="Failed to update password")
+    return {"status": "ok", "message": "Password updated successfully"}
+
+
 @app.get("/api/admin/overview")
-def admin_overview(request: Request):
+def admin_overview(_: None = Depends(verify_api_key)):
     """High-level business metrics."""
-    _check_admin(request)
     at = get_airtable()
 
     speakers = at.list_active_speakers()
     all_leads = at.get_leads()
+    all_podcasts = at.get_podcasts()
 
     total_score = 0
     leads_today = 0
@@ -1707,7 +2447,6 @@ def admin_overview(request: Request):
     for r in all_leads:
         f = r.get('fields', {})
         total_score += f.get('Match Score', 0)
-        # Date Found is stored as ISO datetime
         df = f.get('Date Found', '')
         if isinstance(df, str) and df.startswith(today_str):
             leads_today += 1
@@ -1718,6 +2457,7 @@ def admin_overview(request: Request):
     return {
         "total_speakers": len(speakers),
         "total_leads": len(all_leads),
+        "total_podcasts": len(all_podcasts),
         "avg_score": round(total_score / max(len(all_leads), 1), 1),
         "leads_today": leads_today,
         "triage_breakdown": triage_counts,
@@ -1726,9 +2466,8 @@ def admin_overview(request: Request):
 
 
 @app.get("/api/admin/speakers/{speaker_id}/leads")
-def admin_speaker_leads(speaker_id: str, request: Request):
+def admin_speaker_leads(speaker_id: str, _: None = Depends(verify_api_key)):
     """Get all leads for a specific speaker (admin view)."""
-    _check_admin(request)
     at = get_airtable()
 
     records = at.get_leads(speaker_id=speaker_id)
@@ -1739,4 +2478,18 @@ def admin_speaker_leads(speaker_id: str, request: Request):
     # Sort by score desc
     leads.sort(key=lambda l: l.get("Match Score", 0), reverse=True)
 
-    return {"speaker_id": speaker_id, "count": len(leads), "leads": leads}
+    # Also include podcasts
+    podcast_records = at.get_podcasts(speaker_id=speaker_id)
+    podcasts = [
+        {"id": r["id"], **r.get("fields", {})}
+        for r in podcast_records
+    ]
+    podcasts.sort(key=lambda p: p.get("Match Score", 0), reverse=True)
+
+    return {
+        "speaker_id": speaker_id,
+        "count": len(leads),
+        "leads": leads,
+        "podcast_count": len(podcasts),
+        "podcasts": podcasts,
+    }

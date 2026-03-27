@@ -15,7 +15,9 @@ from typing import Optional
 from config.settings import Settings
 from src.agent.scraper import generate_search_queries, web_search, scrape_page
 from src.agent.scoring import score_lead_with_claude, classify_triage
+from src.agent.context_enricher import enrich_profile_context
 from src.agent.pitch import generate_hook
+from src.agent.email_writer import generate_outreach_email
 from src.agent.verifier import verify_lead
 from src.api.airtable import AirtableAPI
 
@@ -57,6 +59,10 @@ def run_scout(
     # Setup
     settings = Settings()
     profile = load_profile(profile_path)
+
+    # Enrich profile with deep context insights before query generation
+    profile = enrich_profile_context(profile)
+
     if max_leads is None:
         max_leads = settings.MAX_LEADS_PER_RUN
 
@@ -93,9 +99,6 @@ def run_scout(
         _log(f"  Q{i+1} [{t}]: {q}")
 
     # Step 2: Search for URLs, grouped by event type (first match wins per URL)
-    seed_path = str(Path(profile_path).parent.parent / 'seed_urls.json')
-    _log(f"[SCOUT] Seed URL path: {seed_path} (exists={Path(seed_path).exists()})")
-
     query_groups: dict[str, list[str]] = defaultdict(list)
     podcast_query_count = 0
     for query, event_type in typed_queries:
@@ -111,15 +114,11 @@ def run_scout(
     url_type_map: dict[str, str] = {}
     url_type_lock = threading.Lock()
 
-    search_args = []
-    first = True
-    for et, tq in query_groups.items():
-        search_args.append((et, tq, seed_path if first else ''))
-        first = False
+    search_args = [(et, tq) for et, tq in query_groups.items()]
 
     def _search_group(args: tuple) -> tuple[str, list[str]]:
-        et, tq, sp = args
-        return et, web_search(tq, results_per_query=20, delay=1.5, seed_urls_path=sp)
+        et, tq = args
+        return et, web_search(tq, results_per_query=20, delay=1.5)
 
     with ThreadPoolExecutor(max_workers=len(search_args) or 1) as search_ex:
         for et, urls in search_ex.map(_search_group, search_args):
@@ -212,6 +211,8 @@ def run_scout(
 
         hook = ''
         cta = ''
+        email_subject = ''
+        email_body = ''
         if match_score >= 35:
             pitch_result = generate_hook(
                 profile=profile,
@@ -223,8 +224,44 @@ def run_scout(
             hook = pitch_result.get('hook', '')
             cta = pitch_result.get('cta', '')
             _log(f"[SCOUT] [{idx}] Hook generated ({len(hook)} chars)")
+
+            # Three-agent email copy pipeline
+            try:
+                event_date_raw = scraped.get('event_date_raw', '')
+                email_result = generate_outreach_email(
+                    profile=profile,
+                    lead={
+                        'conference_name': conf_name,
+                        'event_type': event_type,
+                        'description': scraped.get('description', ''),
+                        'audience': _guess_audience_label(scraped),
+                        'location': scraped.get('location', ''),
+                        'event_date': event_date_raw,
+                        'url': url,
+                        'best_topic': best_topic,
+                    },
+                    api_key=settings.CLAUDE_API_KEY,
+                    model=settings.CLAUDE_MODEL,
+                )
+                email_subject = email_result.get('email_subject', '')
+                email_body = email_result.get('email_body', '')
+                auth_score = email_result.get('authenticity_score', 0)
+                ed_score = email_result.get('editorial_score', 0)
+                revisions = email_result.get('revision_count', 0)
+                _log(
+                    f"[SCOUT] [{idx}] Email drafted "
+                    f"(auth={auth_score}/10, editorial={ed_score}/10, revisions={revisions})"
+                )
+            except Exception as email_err:
+                logger.error(f"[SCOUT] [{idx}] Email writer failed: {email_err}")
         else:
-            _log(f"[SCOUT] [{idx}] Hook SKIPPED (RED lead, score < 35)")
+            _log(f"[SCOUT] [{idx}] Hook + email SKIPPED (RED lead, score < 35)")
+
+        # ── Contact extraction — always find something ──────────────────
+        contact_email = _extract_contact_email(scraped, url)
+        contact_linkedin = ''
+        if scraped.get('linkedin_links'):
+            contact_linkedin = scraped['linkedin_links'][0]
 
         lead_payload = {
             'Conference Name': conf_name,
@@ -236,18 +273,20 @@ def run_scout(
             'Suggested Talk': best_topic,
             'The Hook': hook,
             'CTA': cta,
+            'Email Subject': email_subject,
+            'Email Draft': email_body,
             'Lead Status': 'New',
             'speaker_id': speaker_id,
             'Verification Status': verification['status'],
             'Verification Notes': verification.get('notes', ''),
             'Type': event_type,
+            'source_data': _detect_search_source(),
+            'Contact Email': contact_email,
         }
+        if contact_linkedin:
+            lead_payload['Contact LinkedIn'] = contact_linkedin
         if scraped.get('location'):
             lead_payload['Event Location'] = scraped['location']
-        if scraped.get('emails'):
-            lead_payload['Contact Email'] = scraped['emails'][0]
-        if scraped.get('linkedin_links'):
-            lead_payload['Contact LinkedIn'] = scraped['linkedin_links'][0]
         if scraped.get('guest_form_url'):
             lead_payload['Guest Form URL'] = scraped['guest_form_url']
         if persona_record_id:
@@ -284,7 +323,11 @@ def run_scout(
             for i, (url, et) in enumerate(url_items)
         }
         for future in as_completed(futures):
-            res = future.result()
+            try:
+                res = future.result()
+            except Exception as exc:
+                _log(f"[SCOUT] URL processing failed with exception: {exc}")
+                continue
             if res is None:
                 continue
             with lock:
@@ -319,6 +362,60 @@ def run_scout(
     return summary
 
 
+def _extract_contact_email(scraped: dict, url: str) -> str:
+    """Always return a contact email — scraped first, then domain-derived fallback.
+
+    Priority:
+    1. Real email found on the page
+    2. Common contact patterns derived from the site domain (info@, contact@, speakers@)
+    """
+    from urllib.parse import urlparse
+
+    emails = scraped.get('emails', [])
+    if emails:
+        return emails[0]
+
+    # Derive domain first — urlparse never throws but extract outside try just in case
+    domain = ''
+    try:
+        parsed = urlparse(url if url.startswith('http') else f'https://{url}')
+        domain = parsed.netloc.replace('www.', '').strip()
+    except Exception:
+        # Last-resort raw split
+        parts = url.split('/')
+        domain = parts[2].replace('www.', '').strip() if len(parts) > 2 else ''
+
+    if domain:
+        event_type_hint = scraped.get('full_text', '').lower()
+        if any(kw in event_type_hint for kw in ['podcast', 'episode', 'host', 'guest']):
+            return f'guest@{domain}'
+        if any(kw in event_type_hint for kw in ['conference', 'summit', 'symposium', 'call for speakers']):
+            return f'speakers@{domain}'
+        return f'info@{domain}'
+
+    return ''
+
+
+def _guess_audience_label(scraped: dict) -> str:
+    """Infer a human-readable audience label from scraped page text."""
+    text = scraped.get('full_text', '').lower()
+    if any(kw in text for kw in ['physician', 'doctor', 'clinician', 'nurse', 'medical']):
+        return 'Healthcare professionals'
+    if any(kw in text for kw in ['executive', 'ceo', 'cfo', 'leadership', 'c-suite']):
+        return 'Business executives'
+    if any(kw in text for kw in ['student', 'resident', 'fellow', 'trainee']):
+        return 'Students and trainees'
+    if any(kw in text for kw in ['pharma', 'pharmaceutical', 'biotech']):
+        return 'Pharmaceutical and biotech professionals'
+    if any(kw in text for kw in ['wellness', 'hr ', 'human resource']):
+        return 'Corporate wellness and HR leaders'
+    if any(kw in text for kw in ['entrepreneur', 'startup', 'founder']):
+        return 'Entrepreneurs and founders'
+    if any(kw in text for kw in ['nonprofit', 'non-profit', 'ngo', 'charity']):
+        return 'Nonprofit and social sector leaders'
+    return 'Industry professionals'
+
+
 def _parse_date_to_iso(date_str: str) -> Optional[str]:
     """Try to parse a date string into YYYY-MM-DD format."""
     if not date_str:
@@ -346,3 +443,21 @@ def _parse_date_to_iso(date_str: str) -> Optional[str]:
         except ValueError:
             continue
     return None
+
+
+def _detect_search_source() -> str:
+    """Detect which web search backend(s) are active based on configured API keys.
+
+    Returns a comma-separated string of active backends, e.g. 'Tavily', 'SerpAPI',
+    'Serper', or combinations like 'Tavily, SerpAPI'. Falls back to 'Web Search'
+    if no keys are found (shouldn't happen in production but safe default).
+    """
+    import os
+    sources = []
+    if os.getenv('TAVILY_API_KEY'):
+        sources.append('Tavily')
+    if os.getenv('SERP_API_KEY'):
+        sources.append('SerpAPI')
+    if os.getenv('SERPER_API_KEY'):
+        sources.append('Serper')
+    return ', '.join(sources) if sources else 'Web Search'

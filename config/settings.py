@@ -30,7 +30,8 @@ class Settings:
     ADMIN_PASSWORD = os.getenv('ADMIN_PASSWORD', '')
 
     # Apify — podcast directory scraper (optional; scraper skips gracefully if absent)
-    APIFY_TOKEN = os.getenv('APIFY_TOKEN_PODCAST_SCRAPER', '')
+    # Accepts either APIFY_TOKEN_PODCAST_SCRAPER or APIFY_API_TOKEN — whichever is set in Railway
+    APIFY_TOKEN = os.getenv('APIFY_TOKEN_PODCAST_SCRAPER') or os.getenv('APIFY_API_TOKEN', '')
 
     # Scheduler
     ENABLE_CRON = os.getenv('ENABLE_CRON', 'true').lower() == 'true'
@@ -39,6 +40,15 @@ class Settings:
         'SCOUT_PROFILE_PATH',
         'config/speaker_profiles/leigh_vinocur.json'
     )
+
+    # Podcast Scout
+    PODCASTS_TABLE = os.getenv('AIRTABLE_PODCASTS_TABLE', 'Podcasts')
+    MAX_PODCASTS_PER_RUN = int(os.getenv('MAX_PODCASTS_PER_RUN', 20))
+    APIFY_API_TOKEN = os.getenv('APIFY_API_TOKEN') or os.getenv('APIFY_TOKEN_PODCAST_SCRAPER', '')
+    PODCAST_INDEX_API_KEY = os.getenv('PODCAST_INDEX_API_KEY', '')
+    PODCAST_INDEX_API_SECRET = os.getenv('PODCAST_INDEX_API_SECRET', '')
+    LISTEN_NOTES_API_KEY = os.getenv('LISTEN_NOTES_API_KEY', '')
+    ENABLE_PODCAST_SCOUT = os.getenv('ENABLE_PODCAST_SCOUT', 'true').lower() == 'true'
 
     def __init__(self):
         missing = []

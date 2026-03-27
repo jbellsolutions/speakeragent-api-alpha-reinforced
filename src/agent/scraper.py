@@ -300,6 +300,9 @@ def generate_search_queries(profile: dict) -> list[tuple[str, str]]:
 
     queries = []
 
+    # Derive primary_title early — used in both conference and podcast queries
+    primary_title = title.split(',')[0].strip() if title else (keywords[0] if keywords else name or 'speaker')
+
     # 1. Conferences — call for speakers (vary keywords + industries)
     for i in range(min(4, len(keywords))):
         kw = keywords[i]
@@ -321,7 +324,6 @@ def generate_search_queries(profile: dict) -> list[tuple[str, str]]:
 
     # 4. Title / credential angle — targets conferences that search by expertise
     if title:
-        primary_title = title.split(',')[0].strip()
         queries.append((f'"{primary_title}" "call for speakers" {year}', 'Conference'))
         queries.append((f'{primary_title} conference speaker {year}', 'Conference'))
     if credentials:
@@ -371,6 +373,13 @@ def generate_search_queries(profile: dict) -> list[tuple[str, str]]:
     if name:
         queries.append((f'"{name}" speaker conference {year}', 'Conference'))
 
+    # 10. Additional queries from deep context insights
+    for insight in profile.get('context_insights', []):
+        for q in insight.get('search_queries', []):
+            if q:
+                event_type = 'Podcast' if 'podcast' in q.lower() else 'Conference'
+                queries.append((q, event_type))
+
     # Deduplicate by query string, preserving order (first type wins)
     seen: set = set()
     deduped = []
@@ -394,21 +403,56 @@ def web_search(queries: list[str],
     2. SerpAPI (Google Search) — requires SERP_API_KEY
     3. Serper (Google Search) — requires SERPER_API_KEY
     4. Bing scraping — fallback when no API keys
-
-    NOTE: Web search is currently disabled. Returns seed URLs only.
     """
-    logger.info("[SEARCH] web_search is DISABLED — returning seed URLs only")
     all_urls = []
-    seen = set()
+    seen: set = set()
+
+    # Always load seed URLs first
     if seed_urls_path:
-        seed_urls = _load_seed_urls(seed_urls_path)
-        for u in seed_urls:
+        for u in _load_seed_urls(seed_urls_path):
             if u not in seen:
                 seen.add(u)
                 all_urls.append(u)
         logger.info(f"[SEARCH] Loaded {len(all_urls)} seed URLs")
-    else:
-        logger.warning("[SEARCH] No seed_urls_path provided — returning empty list")
+
+    # Pick backend based on available API keys
+    tavily_key = os.getenv('TAVILY_API_KEY', '')
+    serp_key = os.getenv('SERP_API_KEY', '')
+    serper_key = os.getenv('SERPER_API_KEY', '')
+
+    search_results: list[str] = []
+    backends_used: list[str] = []
+
+    # Use ALL available search backends — they each surface different results
+    if tavily_key:
+        logger.info("[SEARCH] Backend: Tavily")
+        search_results += _tavily_search(queries, results_per_query, delay)
+        backends_used.append('Tavily')
+    if serp_key:
+        logger.info("[SEARCH] Backend: SerpAPI (organic + news + events + jobs)")
+        search_results += _serpapi_search(queries, results_per_query, delay)
+        search_results += _serpapi_news_search(queries, min(results_per_query, 5), delay)
+        search_results += _serpapi_events_search(queries, delay)
+        search_results += _serpapi_jobs_search(queries, delay)
+        backends_used.append('SerpAPI')
+    if serper_key:
+        logger.info("[SEARCH] Backend: Serper (organic + news)")
+        search_results += _serper_search(queries, results_per_query, delay)
+        search_results += _serper_news_search(queries, min(results_per_query, 5), delay)
+        backends_used.append('Serper')
+    if not search_results:
+        logger.info("[SEARCH] Fallback: Bing (no API results from any backend)")
+        search_results = _bing_search(queries, results_per_query, delay)
+        backends_used.append('Bing')
+
+    logger.info(f"[SEARCH] Backends used: {', '.join(backends_used)} — {len(search_results)} raw results")
+
+    for u in search_results:
+        if u not in seen:
+            seen.add(u)
+            all_urls.append(u)
+
+    logger.info(f"[SEARCH] Total unique URLs collected: {len(all_urls)}")
     return all_urls
 
 
@@ -667,9 +711,9 @@ def _serper_search(queries: list[str],
     if not serper_key:
         return []
 
-    # Filter to pages published in the last 2 months — catches recently announced future events
-    months_ago = _dt.date.today() - _dt.timedelta(days=60)
-    tbs_filter = f'cdr:1,cd_min:{months_ago.month}/{months_ago.day}/{months_ago.year}'
+    # Filter to pages published in the last 60 days
+    sixty_ago = _dt.date.today() - _dt.timedelta(days=60)
+    tbs_filter = f'cdr:1,cd_min:{sixty_ago.month}/{sixty_ago.day}/{sixty_ago.year}'
 
     urls = []
     seen = set()
@@ -679,7 +723,7 @@ def _serper_search(queries: list[str],
             resp = requests.post(
                 'https://google.serper.dev/search',
                 headers={'X-API-KEY': serper_key, 'Content-Type': 'application/json'},
-                json={'q': query, 'num': results_per_query, 'hl': 'en', 'gl': 'us', 'tbs': tbs_filter, 'sort': 'date'},
+                json={'q': query, 'num': results_per_query, 'hl': 'en', 'gl': 'us', 'tbs': tbs_filter},
                 timeout=10,
             )
             if resp.status_code != 200:

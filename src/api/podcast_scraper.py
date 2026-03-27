@@ -29,8 +29,9 @@ logger = logging.getLogger(__name__)
 
 APIFY_BASE_URL = 'https://api.apify.com/v2'
 ACTOR_ID = 'ryanclinton~podcast-directory-scraper'
-DEFAULT_POLL_INTERVAL = 60   # seconds between each status poll
-DEFAULT_TIMEOUT = 30 * 60    # 30 minutes in seconds
+DEFAULT_POLL_INTERVAL = 15   # seconds between each status poll
+DEFAULT_TIMEOUT = 10 * 60    # 10 minutes in seconds
+WAIT_FOR_FINISH = 300        # seconds to wait synchronously on the start call (Apify max)
 MAX_LEAD_WORKERS = 10        # concurrent items processed in thread pool
 
 
@@ -64,13 +65,21 @@ def extract_podcast_queries(profile: dict) -> list:
 # Start Apify run
 # ---------------------------------------------------------------------------
 
-def _start_apify_run(keywords: list, token: str) -> Optional[str]:
+def _start_apify_run(keywords: list, token: str) -> tuple[Optional[str], Optional[list]]:
     """POST to Apify to start a podcast-directory-scraper actor run.
 
-    Returns the run ID string on success, None on failure.
+    Uses waitForFinish={WAIT_FOR_FINISH} so the call blocks up to 5 minutes and
+    returns results immediately if the run completes within that window — avoiding
+    the need to poll and reducing exposure to Railway container restarts.
+
+    Returns:
+        (run_id, items) where:
+        - run_id is the Apify run ID (always set on success)
+        - items is the dataset list if the run already SUCCEEDED, else None
+          (caller should then poll using run_id)
     """
     url = f'{APIFY_BASE_URL}/acts/{ACTOR_ID}/runs'
-    params = {'token': token}
+    params = {'token': token, 'waitForFinish': WAIT_FOR_FINISH}
     payload = {
         'activeOnly': True,
         'includeEpisodes': False,
@@ -85,13 +94,12 @@ def _start_apify_run(keywords: list, token: str) -> Optional[str]:
 
     preview = keywords[:5]
     logger.info(
-        f"[APIFY] Starting actor run — {len(keywords)} searchTerms. "
+        f"[APIFY] Starting actor run — {len(keywords)} searchTerms (waitForFinish={WAIT_FOR_FINISH}s). "
         f"First 5: {preview}{'...' if len(keywords) > 5 else ''}"
     )
-    logger.debug(f"[APIFY] POST {url} with {len(keywords)} searchTerms")
 
     try:
-        resp = requests.post(url, params=params, json=payload, timeout=30)
+        resp = requests.post(url, params=params, json=payload, timeout=WAIT_FOR_FINISH + 30)
         logger.info(f"[APIFY] Start run response — HTTP {resp.status_code}")
 
         if resp.status_code not in (200, 201):
@@ -99,25 +107,49 @@ def _start_apify_run(keywords: list, token: str) -> Optional[str]:
                 f"[APIFY] Failed to start run — HTTP {resp.status_code}: "
                 f"{resp.text[:400]}"
             )
-            return None
+            return None, None
 
         data = resp.json()
-        run_id = (data.get('data') or {}).get('id', '')
+        run_data = data.get('data') or {}
+        run_id = run_data.get('id', '')
         if not run_id:
             logger.error(
                 f"[APIFY] Start run response missing run ID. Full response: {data}"
             )
-            return None
+            return None, None
 
-        logger.info(f"[APIFY] Actor run started successfully — run_id={run_id}")
-        return run_id
+        run_status = run_data.get('status', 'UNKNOWN')
+        logger.info(f"[APIFY] Actor run started — run_id={run_id} status={run_status}")
+
+        # If the run finished within the waitForFinish window, fetch items immediately
+        if run_status == 'SUCCEEDED':
+            logger.info(f"[APIFY] Run completed within waitForFinish window — fetching dataset")
+            items_url = f'{APIFY_BASE_URL}/actor-runs/{run_id}/dataset/items'
+            try:
+                items_resp = requests.get(items_url, params={'token': token}, timeout=30)
+                if items_resp.status_code == 200:
+                    items = items_resp.json()
+                    logger.info(f"[APIFY] Received {len(items)} items immediately (no polling needed)")
+                    return run_id, items if isinstance(items, list) else []
+                else:
+                    logger.warning(f"[APIFY] Dataset fetch HTTP {items_resp.status_code} — will fall back to polling")
+            except Exception as e:
+                logger.warning(f"[APIFY] Dataset fetch error after immediate SUCCEEDED: {e} — falling back to polling")
+
+        if run_status in ('FAILED', 'ABORTED', 'ABORTING', 'TIMED-OUT'):
+            logger.error(f"[APIFY] Run {run_id} ended with terminal status {run_status} — aborting")
+            return run_id, None
+
+        # Still RUNNING/READY after the wait window — caller must poll
+        logger.info(f"[APIFY] Run still {run_status} after {WAIT_FOR_FINISH}s — polling required")
+        return run_id, None
 
     except requests.exceptions.Timeout:
-        logger.error("[APIFY] Timeout (30s) while starting actor run")
-        return None
+        logger.error(f"[APIFY] Timeout ({WAIT_FOR_FINISH + 30}s) while starting actor run")
+        return None, None
     except Exception as e:
         logger.error(f"[APIFY] Unexpected error starting actor run: {e}", exc_info=True)
-        return None
+        return None, None
 
 
 # ---------------------------------------------------------------------------
@@ -506,7 +538,7 @@ def _process_single_item(
     )
 
     # Step 2: Dedup check before expensive Claude calls
-    if at.lead_exists(speaker_id, podcast_name):
+    if at.podcast_exists(speaker_id, podcast_name):
         logger.info(f"[APIFY] [{idx}] SKIP: Duplicate — '{podcast_name}'")
         local['skipped_duplicate'] += 1
         return local
@@ -592,90 +624,48 @@ def _process_single_item(
             f"[APIFY] [{idx}] Hook skipped — RED lead (score {match_score} < 35)"
         )
 
-    # Step 7a: Save contact to Contacts table (separate from lead)
+    # Contact email for payload
     contact_email = scraped['emails'][0] if scraped.get('emails') else ''
-    if contact_email or scraped.get('contact_name'):
-        if contact_email and at.contact_exists(speaker_id, contact_email):
-            logger.info(
-                f"[APIFY] [{idx}] Contact already exists for {contact_email} — skipping create"
-            )
-        else:
-            contact_fields = {
-                'speaker_id': speaker_id,
-                'date_added': date.today().isoformat(),
-                'contact_type': 'Podcast',
-                'status': 'New',
-            }
-            if scraped.get('contact_name'):
-                contact_fields['full_name'] = scraped['contact_name']
-            if contact_email:
-                contact_fields['email'] = contact_email
-            if scraped.get('contact_phone'):
-                contact_fields['phone'] = scraped['contact_phone']
-            if scraped.get('linkedin_links'):
-                contact_fields['linkedin_url'] = scraped['linkedin_links'][0]
-            if scraped.get('url'):
-                contact_fields['website_url'] = scraped['url']
-            if scraped.get('role_title'):
-                contact_fields['role_title'] = scraped['role_title']
-            if scraped.get('organization'):
-                contact_fields['organization'] = scraped['organization']
-            if podcast_name:
-                contact_fields['notes'] = f'Source podcast: {podcast_name}'
-            if persona_record_id:
-                contact_fields['persona_id'] = persona_record_id
-            contact_record = at.create_contact(contact_fields)
-            if contact_record:
-                logger.info(
-                    f"[APIFY] [{idx}] Contact saved — "
-                    f"name={contact_fields.get('full_name', '(no name)')} "
-                    f"email={contact_email or '(no email)'}"
-                )
-            else:
-                logger.warning(
-                    f"[APIFY] [{idx}] Failed to save contact for '{podcast_name}'"
-                )
-    else:
-        logger.info(f"[APIFY] [{idx}] No contact info available — skipping Contacts table")
 
-    # Step 7b: Build Airtable lead payload (Conferences table)
+    # Step 7: Build Airtable podcast payload
     podcast_url = scraped.get('url', '')
     if podcast_url and not podcast_url.startswith('http'):
         podcast_url = f'https://{podcast_url}'
 
-    lead_payload = {
-        'Conference Name': podcast_name,
+    host_name = scraped.get('contact_name', '')
+
+    podcast_payload = {
+        'Podcast Name': podcast_name,
         'Date Found': date.today().isoformat(),
         'Lead Triage': triage,
         'Match Score': match_score,
-        'Pay Estimate': score_result.get('pay_estimate', ''),
-        'Conference URL': podcast_url,
-        'Suggested Talk': best_topic,
+        'Podcast URL': podcast_url,
+        'Best Topic': best_topic,
         'The Hook': hook,
         'CTA': cta,
         'Lead Status': 'New',
         'speaker_id': speaker_id,
         'Verification Status': verification['status'],
         'Verification Notes': verification.get('notes', ''),
-        'Type': 'Podcast',
+        'Data Source': 'Apple Podcasts',
     }
-    if scraped.get('contact_name'):
-        lead_payload['Contact Name'] = scraped['contact_name']
+    if host_name:
+        podcast_payload['Host Name'] = host_name
     if contact_email:
-        lead_payload['Contact Email'] = contact_email
+        podcast_payload['Contact Email'] = contact_email
     if scraped.get('linkedin_links'):
-        lead_payload['Contact LinkedIn'] = scraped['linkedin_links'][0]
+        podcast_payload['Contact LinkedIn'] = scraped['linkedin_links'][0]
     if scraped.get('guest_form_url'):
-        lead_payload['Guest Form URL'] = scraped['guest_form_url']
+        podcast_payload['Booking URL'] = scraped['guest_form_url']
     if persona_record_id:
-        lead_payload['persona_id'] = persona_record_id
+        podcast_payload['persona_id'] = persona_record_id
 
-    # Step 8: Push lead to Airtable Conferences table
-    push_result = at.push_lead(lead_payload)
+    # Step 8: Push to Airtable Podcasts table
+    push_result = at.push_podcast(podcast_payload)
     if push_result:
         local['pushed'] += 1
         logger.info(
-            f"[APIFY] [{idx}] PUSHED to Airtable: '{podcast_name}' "
+            f"[APIFY] [{idx}] PUSHED to Podcasts table: '{podcast_name}' "
             f"(id={push_result.get('id')})"
         )
     else:
@@ -704,7 +694,7 @@ def _process_and_save_leads(
         base_id=settings.AIRTABLE_BASE_ID,
         leads_table=settings.LEADS_TABLE,
         speakers_table=settings.SPEAKERS_TABLE,
-        contacts_table='Contacts',
+        podcasts_table=settings.PODCASTS_TABLE,
     )
 
     summary = {
@@ -793,25 +783,28 @@ def run_apify_podcast_scraper(
             )
             return
 
-        # Step 2: Start the Apify actor run
-        run_id = _start_apify_run(keywords, token)
+        # Step 2: Start the Apify actor run (blocks up to WAIT_FOR_FINISH seconds)
+        run_id, items = _start_apify_run(keywords, token)
         if not run_id:
             logger.error(
                 f"[APIFY] Failed to start actor run for speaker={speaker_id} — aborting"
             )
             return
 
-        # Step 3: Poll for results with 30-minute timeout
-        logger.info(
-            f"[APIFY] Polling for results — run_id={run_id} "
-            f"timeout={DEFAULT_TIMEOUT}s interval={DEFAULT_POLL_INTERVAL}s"
-        )
-        items = _poll_for_results(
-            run_id=run_id,
-            token=token,
-            timeout_sec=DEFAULT_TIMEOUT,
-            poll_interval_sec=DEFAULT_POLL_INTERVAL,
-        )
+        # Step 3: If items not already returned (run still in progress), poll for results
+        if items is None:
+            logger.info(
+                f"[APIFY] Polling for results — run_id={run_id} "
+                f"timeout={DEFAULT_TIMEOUT}s interval={DEFAULT_POLL_INTERVAL}s"
+            )
+            items = _poll_for_results(
+                run_id=run_id,
+                token=token,
+                timeout_sec=DEFAULT_TIMEOUT,
+                poll_interval_sec=DEFAULT_POLL_INTERVAL,
+            )
+        else:
+            logger.info(f"[APIFY] Skipping poll — items already received from start call")
 
         if items is None:
             logger.error(
