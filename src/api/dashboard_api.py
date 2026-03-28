@@ -2036,7 +2036,7 @@ class VoucherRedeemRequest(BaseModel):
 def redeem_voucher(speaker_id: str, body: VoucherRedeemRequest, _: None = Depends(verify_api_key)):
     """Redeem a voucher code to upgrade the speaker's plan. Each speaker may redeem once."""
     code = body.code.strip().upper()
-    tier = settings.VOUCHER_CODES.get(code)
+    tier = Settings.VOUCHER_CODES.get(code)
     if not tier:
         raise HTTPException(status_code=400, detail="Invalid voucher code")
 
