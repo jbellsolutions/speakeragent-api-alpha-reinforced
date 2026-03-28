@@ -2028,6 +2028,10 @@ def update_speaker_plan(speaker_id: str, _: None = Depends(verify_api_key), tier
     }
 
 
+class VoucherRedeemRequest(BaseModel):
+    code: str
+
+
 @app.post("/api/speaker/{speaker_id}/redeem-voucher")
 def redeem_voucher(speaker_id: str, body: VoucherRedeemRequest, _: None = Depends(verify_api_key)):
     """Redeem a voucher code to upgrade the speaker's plan. Each speaker may redeem once."""
@@ -2450,10 +2454,6 @@ def speaker_login(body: SpeakerLogin):
 
 class PasswordResetRequest(BaseModel):
     password: str
-
-
-class VoucherRedeemRequest(BaseModel):
-    code: str
 
 
 @app.post("/api/speaker/{speaker_id}/reset-password")
