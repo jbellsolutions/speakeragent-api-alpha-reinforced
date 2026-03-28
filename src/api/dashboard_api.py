@@ -31,6 +31,7 @@ from src.api.admin_api import router as admin_router
 from src.api.checklist_api import router as checklist_router
 from src.api.contact_api import router as contact_router
 from src.api.persona_api import router as persona_router, _body_to_fields as _persona_fields_from_body
+from src.api.stripe_api import router as stripe_router
 from src.api.deps import verify_api_key, TIER_MAX_PERSONAS
 
 logger = logging.getLogger(__name__)
@@ -626,6 +627,7 @@ app.include_router(admin_router)
 app.include_router(checklist_router)
 app.include_router(contact_router)
 app.include_router(persona_router)
+app.include_router(stripe_router)
 
 @app.exception_handler(RequestValidationError)
 async def validation_exception_handler(request: Request, exc: RequestValidationError):
@@ -1655,6 +1657,7 @@ def get_speaker(speaker_id: str, _: None = Depends(verify_api_key)):
             'scouts_used': scouts_used,
             'scouts_remaining': max(0, max_scout_runs - scouts_used),
             'resets_at': resets_at,
+            'voucher_redeemed': bool(fields.get('voucher_redeemed')),
         }
 
     return result
@@ -2022,6 +2025,42 @@ def update_speaker_plan(speaker_id: str, _: None = Depends(verify_api_key), tier
         "max_leads_per_run": _TIER_MAX_LEADS[tier],
         "scouts_used": 0,
         "scouts_reset_date": date.today().isoformat(),
+    }
+
+
+@app.post("/api/speaker/{speaker_id}/redeem-voucher")
+def redeem_voucher(speaker_id: str, body: VoucherRedeemRequest, _: None = Depends(verify_api_key)):
+    """Redeem a voucher code to upgrade the speaker's plan. Each speaker may redeem once."""
+    code = body.code.strip().upper()
+    tier = settings.VOUCHER_CODES.get(code)
+    if not tier:
+        raise HTTPException(status_code=400, detail="Invalid voucher code")
+
+    at = get_airtable()
+    record = at.get_speaker(speaker_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="Speaker not found")
+
+    fields = record.get('fields', {})
+    if fields.get('voucher_redeemed'):
+        raise HTTPException(status_code=409, detail="A voucher has already been redeemed on this account")
+
+    result = at.update_speaker(record['id'], {
+        'Plan': tier,
+        'scouts_used': 0,
+        'scouts_reset_date': date.today().isoformat(),
+        'voucher_redeemed': True,
+        'voucher_code': code,
+    })
+    if not result:
+        raise HTTPException(status_code=500, detail="Failed to redeem voucher")
+
+    logger.info(f"[VOUCHER] Speaker {speaker_id} redeemed code {code} → {tier} plan")
+    return {
+        "speaker_id": speaker_id,
+        "tier": tier,
+        "voucher_code": code,
+        "message": f"Voucher redeemed! Your account has been upgraded to {tier}.",
     }
 
 
@@ -2411,6 +2450,10 @@ def speaker_login(body: SpeakerLogin):
 
 class PasswordResetRequest(BaseModel):
     password: str
+
+
+class VoucherRedeemRequest(BaseModel):
+    code: str
 
 
 @app.post("/api/speaker/{speaker_id}/reset-password")

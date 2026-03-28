@@ -20,10 +20,20 @@ TIER_MAX_PERSONAS: dict[str, int] = {
 def verify_api_key(key: Optional[str] = Depends(_api_key_header)):
     """Require a valid X-API-Key header on protected endpoints.
 
-    If API_KEY env var is not set, auth is skipped (development mode).
+    If API_KEY env var is not set AND we are in development mode, auth is
+    skipped. In production, a missing API_KEY is a hard startup error — see
+    the Settings.__init__ check in config/settings.py.
     """
     expected = os.getenv('API_KEY', '')
+    environment = os.getenv('ENVIRONMENT', 'development')
     if not expected:
-        return  # No API_KEY configured — allow all requests (dev mode)
+        if environment != 'development':
+            # Hard fail — should have been caught at startup but guard here too
+            raise HTTPException(
+                status_code=503,
+                detail="Service is not configured for authenticated access."
+            )
+        # Dev mode only
+        return
     if key != expected:
         raise HTTPException(status_code=401, detail="Invalid or missing API key")
