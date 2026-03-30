@@ -18,6 +18,7 @@ from src.agent.scoring import score_lead_with_claude, classify_triage
 from src.agent.context_enricher import enrich_profile_context
 from src.agent.pitch import generate_hook
 from src.agent.email_writer import generate_outreach_email
+from src.agent.email_filter import is_valid_contact_email, classify_email
 from src.agent.verifier import verify_lead
 from src.api.airtable import AirtableAPI
 
@@ -258,7 +259,10 @@ def run_scout(
             _log(f"[SCOUT] [{idx}] Hook + email SKIPPED (RED lead, score < 35)")
 
         # ── Contact extraction — always find something ──────────────────
-        contact_email = _extract_contact_email(scraped, url)
+        raw_email = _extract_contact_email(scraped, url)
+        email_classification = classify_email(raw_email)
+        # Only deliver valid or unverified emails; block platform/placeholder addresses
+        contact_email = raw_email if email_classification != "invalid" else ""
         contact_linkedin = ''
         if scraped.get('linkedin_links'):
             contact_linkedin = scraped['linkedin_links'][0]
@@ -282,6 +286,7 @@ def run_scout(
             'Type': event_type,
             'source_data': _detect_search_source(),
             'Contact Email': contact_email,
+            'Contact Verified': email_classification,  # 'valid' | 'unverified' | 'invalid'
         }
         if contact_linkedin:
             lead_payload['Contact LinkedIn'] = contact_linkedin

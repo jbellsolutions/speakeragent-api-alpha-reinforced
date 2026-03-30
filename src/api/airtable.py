@@ -226,6 +226,41 @@ class AirtableAPI:
             logger.error(f"Failed to update lead {record_id}: {e}")
             return None
 
+    def get_stale_leads(self) -> list:
+        """Fetch all leads where event_date or cfp_deadline is in the past and not yet archived."""
+        formula = (
+            "AND("
+            "  OR("
+            "    AND({Event Date} != '', IS_BEFORE({Event Date}, TODAY())),"
+            "    AND({CFP Deadline} != '', IS_BEFORE({CFP Deadline}, TODAY()))"
+            "  ),"
+            "  {Lead Status} != 'Archived'"
+            ")"
+        )
+        all_records = []
+        offset = None
+        params: dict = {'filterByFormula': formula}
+        while True:
+            if offset:
+                params['offset'] = offset
+            try:
+                resp = requests.get(
+                    f'{self.base_url}/{self.leads_table}',
+                    headers=self.headers,
+                    params=params,
+                    timeout=30,
+                )
+                resp.raise_for_status()
+                data = resp.json()
+                all_records.extend(data.get('records', []))
+                offset = data.get('offset')
+                if not offset:
+                    break
+            except Exception as e:
+                logger.error(f"Failed to fetch stale leads: {e}")
+                break
+        return all_records
+
     def get_lead_stats(self, speaker_id: str, persona_id: str = '') -> dict:
         """Get aggregated stats for a speaker's leads."""
         leads = self.get_leads(speaker_id=speaker_id, persona_id=persona_id)

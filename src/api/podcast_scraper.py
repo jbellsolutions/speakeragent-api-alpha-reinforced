@@ -23,6 +23,7 @@ from src.api.airtable import AirtableAPI
 from src.agent.scraper import generate_search_queries, scrape_page
 from src.agent.scoring import score_lead_with_claude
 from src.agent.verifier import verify_lead
+from src.agent.email_filter import classify_email
 from src.agent.pitch import generate_hook
 
 logger = logging.getLogger(__name__)
@@ -624,8 +625,10 @@ def _process_single_item(
             f"[APIFY] [{idx}] Hook skipped — RED lead (score {match_score} < 35)"
         )
 
-    # Contact email for payload
-    contact_email = scraped['emails'][0] if scraped.get('emails') else ''
+    # Contact email for payload — filter out platform/placeholder addresses
+    raw_email = scraped['emails'][0] if scraped.get('emails') else ''
+    email_classification = classify_email(raw_email)
+    contact_email = raw_email if email_classification != "invalid" else ''
 
     # Step 7: Build Airtable podcast payload
     podcast_url = scraped.get('url', '')
@@ -653,6 +656,7 @@ def _process_single_item(
         podcast_payload['Host Name'] = host_name
     if contact_email:
         podcast_payload['Contact Email'] = contact_email
+        podcast_payload['Contact Verified'] = email_classification
     if scraped.get('linkedin_links'):
         podcast_payload['Contact LinkedIn'] = scraped['linkedin_links'][0]
     if scraped.get('guest_form_url'):

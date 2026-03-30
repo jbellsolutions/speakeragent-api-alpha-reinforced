@@ -4,6 +4,7 @@ Serves endpoints that the frontend (Vercel/Next.js) calls to display leads.
 Includes APScheduler for daily scout cron job.
 """
 
+import hmac
 import json
 import logging
 import os
@@ -33,6 +34,7 @@ from src.api.contact_api import router as contact_router
 from src.api.persona_api import router as persona_router, _body_to_fields as _persona_fields_from_body
 from src.api.stripe_api import router as stripe_router
 from src.api.deps import verify_api_key, TIER_MAX_PERSONAS
+from src.agent.email_filter import is_valid_contact_email
 
 logger = logging.getLogger(__name__)
 
@@ -587,6 +589,37 @@ def _run_daily_scout():
         logger.error(f"[CRON] Daily scout failed: {e}", exc_info=True)
 
 
+def _archive_stale_leads() -> dict:
+    """Archive leads where event_date or cfp_deadline is in the past.
+
+    Spec ref: T0-2
+    Runs nightly at 2am UTC. Also callable via /api/cron/archive-stale-leads.
+    """
+    at = get_airtable()
+    stale = at.get_stale_leads()
+    archived = 0
+    errors = 0
+    today = date.today().isoformat()
+
+    for record in stale:
+        record_id = record.get('id', '')
+        if not record_id:
+            continue
+        try:
+            at.update_lead(record_id, {
+                'Lead Status': 'Archived',
+                'archived_reason': 'event_past',
+                'archived_at': today,
+            })
+            archived += 1
+        except Exception as e:
+            logger.error(f"[ARCHIVE] Failed to archive lead {record_id}: {e}")
+            errors += 1
+
+    logger.info(f"[ARCHIVE] Stale lead sweep complete — archived: {archived}, errors: {errors}, total found: {len(stale)}")
+    return {"archived": archived, "errors": errors, "total_stale": len(stale)}
+
+
 _scheduler = None
 
 
@@ -608,8 +641,16 @@ async def lifespan(app: FastAPI):
             id='daily_scout',
             replace_existing=True,
         )
+        # 2 AM UTC — archive past events before the day's scout run
+        _scheduler.add_job(
+            _archive_stale_leads,
+            CronTrigger(hour=2, minute=0, timezone='UTC'),
+            id='archive_stale_leads',
+            replace_existing=True,
+        )
         _scheduler.start()
         logger.info("[CRON] Daily scout scheduled for 11:00 UTC (6 AM EST)")
+        logger.info("[CRON] Stale lead archive scheduled for 02:00 UTC")
     yield
     if _scheduler:
         _scheduler.shutdown()
@@ -744,6 +785,13 @@ class SpeakerRegistration(BaseModel):
 def health_check():
     cron_active = _scheduler is not None and _scheduler.running if _scheduler else False
     return {"status": "ok", "cron_active": cron_active}
+
+
+@app.post("/api/cron/archive-stale-leads")
+def cron_archive_stale_leads(_: None = Depends(verify_api_key)):
+    """Manually trigger the stale lead archive sweep. Normally runs at 2am UTC via cron."""
+    result = _archive_stale_leads()
+    return {"status": "ok", **result}
 
 
 class SendEmailRequest(BaseModel):
@@ -1383,6 +1431,9 @@ def _send_outreach_email(emailFrom:str, at: AirtableAPI, lead_id: str, fields: d
     contact_email = fields.get('Contact Email', '')
     if not contact_email:
         logger.info(f"[EMAIL] No contact email for lead {lead_id}, skipping outreach")
+        return
+    if not is_valid_contact_email(contact_email):
+        logger.warning(f"[EMAIL] Blocked invalid/platform email for lead {lead_id}: {contact_email}")
         return
 
     subject = fields.get('Suggested Talk', 'Speaking Opportunity')
@@ -2397,12 +2448,13 @@ def dashboard(
 # ── Admin ──────────────────────────────────────────────────
 
 def _check_admin(request: Request):
-    """Verify admin password from Authorization header."""
+    """Verify admin password from Authorization header (timing-safe)."""
     admin_pw = os.getenv('ADMIN_PASSWORD', '')
     if not admin_pw:
         raise HTTPException(status_code=503, detail="Admin not configured")
     auth = request.headers.get('Authorization', '')
-    if not auth.startswith('Bearer ') or auth[7:] != admin_pw:
+    token = auth[7:] if auth.startswith('Bearer ') else ''
+    if not hmac.compare_digest(token.encode(), admin_pw.encode()):
         raise HTTPException(status_code=401, detail="Unauthorized")
 
 
@@ -2416,7 +2468,7 @@ def admin_login(body: AdminLogin):
     admin_pw = os.getenv('ADMIN_PASSWORD', '')
     if not admin_pw:
         raise HTTPException(status_code=503, detail="Admin not configured")
-    if body.password != admin_pw:
+    if not hmac.compare_digest(body.password.encode(), admin_pw.encode()):
         raise HTTPException(status_code=401, detail="Invalid password")
     return {"status": "ok"}
 
