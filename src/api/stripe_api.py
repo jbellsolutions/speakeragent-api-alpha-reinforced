@@ -48,7 +48,11 @@ def _init_stripe() -> None:
 # ── Airtable helper ───────────────────────────────────────────────────────────
 
 def _get_airtable() -> AirtableAPI:
-    return AirtableAPI(Settings.AIRTABLE_API_KEY, Settings.AIRTABLE_BASE_ID)
+    return AirtableAPI(
+        Settings.AIRTABLE_API_KEY,
+        Settings.AIRTABLE_BASE_ID,
+        webhook_events_table=Settings.WEBHOOK_EVENTS_TABLE,
+    )
 
 
 def _get_speaker_by_id(at: AirtableAPI, speaker_id: str) -> dict:
@@ -383,7 +387,18 @@ async def stripe_webhook(request: Request):
 
 def _process_webhook_event(event: dict) -> None:
     """Dispatch webhook events to their handler. Called synchronously from the endpoint."""
+    event_id = event.get("id", "")
     event_type = event.get("type", "")
+
+    # Idempotency guard — Stripe may deliver the same event more than once on
+    # retries. Check ProcessedWebhookEvents before doing any Airtable writes.
+    # On table-not-found or Airtable error, the check returns False (safe-fail:
+    # prefer a duplicate write over a missed event).
+    at = _get_airtable()
+    if at.is_webhook_event_processed(event_id):
+        logger.info(f"[STRIPE][WEBHOOK] Duplicate event {event_id} ({event_type}) — skipping")
+        return
+
     logger.info(f"[STRIPE][WEBHOOK] Processing event type={event_type}")
 
     if event_type == "customer.subscription.created":
@@ -406,6 +421,12 @@ def _process_webhook_event(event: dict) -> None:
 
     else:
         logger.debug(f"[STRIPE][WEBHOOK] Unhandled event type: {event_type}")
+        return  # Don't mark unhandled events as processed — nothing was written
+
+    # Mark the event as processed only after the handler completes successfully.
+    # If the handler throws, the exception propagates to the endpoint which
+    # returns 500, causing Stripe to retry — so we never mark a failed event.
+    at.mark_webhook_event_processed(event_id, event_type)
 
 
 # ── Webhook event handlers ─────────────────────────────────────────────────────

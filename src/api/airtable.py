@@ -55,7 +55,8 @@ class AirtableAPI:
                  speakers_table: str = 'Speakers',
                  persona_table: str = 'Speaker_Persona',
                  contacts_table: str = 'Contacts',
-                 podcasts_table: str = 'Podcasts'):
+                 podcasts_table: str = 'Podcasts',
+                 webhook_events_table: str = 'ProcessedWebhookEvents'):
         self.api_key = api_key
         self.base_id = base_id
         self.leads_table = leads_table
@@ -63,6 +64,7 @@ class AirtableAPI:
         self.persona_table = persona_table
         self.contacts_table = contacts_table
         self.podcasts_table = podcasts_table
+        self.webhook_events_table = webhook_events_table
         self.base_url = f'https://api.airtable.com/v0/{base_id}'
         self.headers = {
             'Authorization': f'Bearer {api_key}',
@@ -1020,3 +1022,79 @@ class AirtableAPI:
         if stats['total'] > 0:
             stats['avg_score'] = round(total_score / stats['total'], 1)
         return stats
+
+    # ── Webhook idempotency ────────────────────────────────────────────────────
+
+    def is_webhook_event_processed(self, event_id: str) -> bool:
+        """Check whether a Stripe webhook event has already been processed.
+
+        Looks up the ProcessedWebhookEvents table by the event_id field.
+        Returns True if a matching record exists (duplicate — skip processing).
+
+        Note: This is a read-before-write check and carries a TOCTOU risk under
+        concurrent requests for the same event_id. In practice Stripe serialises
+        retries per event and the race window is negligible, but it is not a
+        strict guarantee. For most production volumes this is safe enough without
+        requiring Redis or a relational DB.
+        """
+        try:
+            formula = f"{{event_id}} = '{event_id}'"
+            resp = requests.get(
+                f'{self.base_url}/{self.webhook_events_table}',
+                headers=self.headers,
+                params={'filterByFormula': formula, 'maxRecords': 1},
+                timeout=10,
+            )
+            if resp.status_code == 404:
+                # Table doesn't exist yet — treat as not processed (graceful degradation)
+                logger.warning(
+                    "[AIRTABLE] ProcessedWebhookEvents table not found — "
+                    "idempotency check skipped. Create the table to enable deduplication."
+                )
+                return False
+            resp.raise_for_status()
+            records = resp.json().get('records', [])
+            return len(records) > 0
+        except Exception as e:
+            logger.error(f"[AIRTABLE] Idempotency check failed for {event_id}: {e}")
+            # On error, allow processing (safe-fail: prefer duplicate write over missed event)
+            return False
+
+    def mark_webhook_event_processed(self, event_id: str, event_type: str) -> None:
+        """Record a Stripe webhook event ID to prevent double-processing on retries.
+
+        Creates a row in ProcessedWebhookEvents with the event_id, event_type,
+        and processed_at timestamp. If the table doesn't exist yet, logs a
+        warning and continues rather than blocking the webhook response.
+
+        To enable deduplication: create an Airtable table named
+        'ProcessedWebhookEvents' with these fields:
+          - event_id       (Single line text)
+          - event_type     (Single line text)
+          - processed_at   (Date — include time field enabled)
+        """
+        from datetime import datetime, timezone
+        try:
+            payload = {
+                'fields': {
+                    'event_id': event_id,
+                    'event_type': event_type,
+                    'processed_at': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.000Z'),
+                }
+            }
+            resp = requests.post(
+                f'{self.base_url}/{self.webhook_events_table}',
+                headers=self.headers,
+                json=payload,
+                timeout=10,
+            )
+            if resp.status_code == 404:
+                logger.warning(
+                    f"[AIRTABLE] ProcessedWebhookEvents table not found — "
+                    f"could not mark {event_id} as processed. "
+                    "Create the table to enable webhook deduplication (see docstring)."
+                )
+                return
+            resp.raise_for_status()
+        except Exception as e:
+            logger.error(f"[AIRTABLE] Failed to mark {event_id} as processed: {e}")

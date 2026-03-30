@@ -19,6 +19,7 @@ class Settings:
     SPEAKERS_TABLE = os.getenv('AIRTABLE_SPEAKERS_TABLE', 'Speakers')
     PERSONA_TABLE = os.getenv('AIRTABLE_PERSONA_TABLE', 'Speaker_Persona')
     CONTACTS_TABLE = os.getenv('AIRTABLE_CONTACTS_TABLE', 'Contacts')
+    WEBHOOK_EVENTS_TABLE = os.getenv('AIRTABLE_WEBHOOK_EVENTS_TABLE', 'ProcessedWebhookEvents')
 
     # Deployment / CORS
     CORS_ORIGINS = os.getenv('CORS_ORIGINS', 'http://localhost:3000')
