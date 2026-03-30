@@ -874,12 +874,32 @@ def list_leads(
         status=status or '',
         triage=triage or '',
     )
+    def _enrich_lead(r: dict) -> dict:
+        """T2-9: Inject Source URL from Conference URL when not explicitly set.
+        Also gate out leads with no verifiable URL — mark for admin review."""
+        fields = r.get("fields", {})
+        lead = {"id": r["id"], **fields}
+
+        # Populate Source URL from Conference URL if not already set
+        if not lead.get("Source URL"):
+            lead["Source URL"] = fields.get("Conference URL", "")
+
+        # Quality gate: flag leads with no URL at all
+        if not lead.get("Source URL") and not lead.get("Conference URL"):
+            lead["_needs_review"] = True
+            lead["_review_reason"] = "no_source_url"
+
+        return lead
+
+    enriched = [_enrich_lead(r) for r in records]
+
+    # Exclude leads flagged for admin review from user-facing response
+    user_leads = [l for l in enriched if not l.get("_needs_review")]
+
     return {
-        "count": len(records),
-        "leads": [
-            {"id": r["id"], **r.get("fields", {})}
-            for r in records
-        ]
+        "count": len(user_leads),
+        "leads": user_leads,
+        "flagged_count": len(enriched) - len(user_leads),
     }
 
 
@@ -898,7 +918,12 @@ def get_lead(lead_id: str, _: None = Depends(verify_api_key)):
     record = at.get_lead_by_id(lead_id)
     if not record:
         raise HTTPException(status_code=404, detail="Lead not found")
-    return {"id": record["id"], **record.get("fields", {})}
+    fields = record.get("fields", {})
+    lead = {"id": record["id"], **fields}
+    # T2-9: always expose Source URL
+    if not lead.get("Source URL"):
+        lead["Source URL"] = fields.get("Conference URL", "")
+    return lead
 
 
 @app.put("/api/leads/{lead_id}/status")
@@ -2566,10 +2591,14 @@ def admin_speaker_leads(speaker_id: str, _: None = Depends(verify_api_key)):
     at = get_airtable()
 
     records = at.get_leads(speaker_id=speaker_id)
-    leads = [
-        {"id": r["id"], **r.get("fields", {})}
-        for r in records
-    ]
+    leads = []
+    for r in records:
+        fields = r.get("fields", {})
+        lead = {"id": r["id"], **fields}
+        # T2-9: inject Source URL from Conference URL for admin view too
+        if not lead.get("Source URL"):
+            lead["Source URL"] = fields.get("Conference URL", "")
+        leads.append(lead)
     # Sort by score desc
     leads.sort(key=lambda l: l.get("Match Score", 0), reverse=True)
 
