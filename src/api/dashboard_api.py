@@ -926,6 +926,93 @@ def get_lead(lead_id: str, _: None = Depends(verify_api_key)):
     return lead
 
 
+class EnrichByNameRequest(BaseModel):
+    name: str
+    organization: str = ''
+    speaker_id: str = ''  # optional — for logging
+
+
+@app.post("/api/contacts/enrich-by-name")
+def enrich_contact_by_name_endpoint(
+    body: EnrichByNameRequest,
+    _: None = Depends(verify_api_key),
+):
+    """Given a contact name, find their LinkedIn URL and email address.
+
+    Runs a cost-ordered waterfall:
+      1. Google → LinkedIn profile URL (free)
+      2. Apify Bulk Decision Makers Email Finder (paid, if configured)
+      3. Apify Waterfall Contact Enricher (paid, if configured)
+      4. DNS MX verification
+    """
+    from src.agent.contact_enricher import enrich_contact_by_name as _enrich
+    settings = Settings()
+    result = _enrich(
+        name=body.name,
+        organization=body.organization,
+        apify_token=settings.APIFY_TOKEN or settings.APIFY_API_TOKEN,
+    )
+    return result
+
+
+@app.post("/api/leads/{lead_id}/refresh")
+def refresh_lead_endpoint(
+    lead_id: str,
+    speaker_id: str = Query(...),
+    persona_id: Optional[str] = Query(None),
+    _: None = Depends(verify_api_key),
+):
+    """Re-scrape, re-score, and regenerate copy for an existing lead.
+
+    Preserves Lead Status. Updates score, triage, hook, email, contact info.
+    Runs in background — returns immediately.
+    """
+    at = get_airtable()
+
+    # Resolve profile path (same logic as scout trigger)
+    if persona_id:
+        persona = at.get_persona_by_id(persona_id)
+        if not persona:
+            raise HTTPException(status_code=404, detail="Persona not found")
+        profile_path = f"config/speaker_profiles/{speaker_id}_{persona_id}.json"
+    else:
+        persona = at.get_persona(speaker_id)
+        if persona:
+            persona_id = persona['id']
+            profile_path = f"config/speaker_profiles/{speaker_id}_{persona_id}.json"
+        else:
+            profile_path = f"config/speaker_profiles/{speaker_id}.json"
+
+    def _run():
+        from src.agent.refresher import refresh_lead
+        from src.api.profile_utils import build_profile_from_fields
+        import json
+        from pathlib import Path as _Path
+        settings = Settings()
+        try:
+            # Rebuild profile (same as scout — tolerates ephemeral FS)
+            profile_path_final = _rebuild_profile_from_airtable(speaker_id, profile_path, persona_id or '')
+            p = _Path(profile_path_final)
+            if p.exists():
+                with open(p) as f:
+                    profile = json.load(f)
+            else:
+                speaker = at.get_speaker(speaker_id)
+                p_rec = at.get_persona_by_id(persona_id) if persona_id else at.get_persona(speaker_id)
+                fields = {
+                    **(speaker.get('fields', {}) if speaker else {}),
+                    **(p_rec.get('fields', {}) if p_rec else {}),
+                }
+                profile = build_profile_from_fields(fields)
+            result = refresh_lead(lead_id, at, profile, settings)
+            logger.info(f"[REFRESH] Lead {lead_id} complete: {result}")
+        except Exception as e:
+            logger.error(f"[REFRESH] Lead {lead_id} failed: {e}", exc_info=True)
+
+    threading.Thread(target=_run, daemon=True).start()
+    return {'status': 'refreshing', 'lead_id': lead_id, 'speaker_id': speaker_id}
+
+
 @app.put("/api/leads/{lead_id}/status")
 def update_lead_status(lead_id: str, body: StatusUpdate, _: None = Depends(verify_api_key)):
     """Update lead status (New -> Contacted -> Replied -> Booked -> Passed -> Rejected)."""
@@ -1396,6 +1483,62 @@ def get_podcast(podcast_id: str, _: None = Depends(verify_api_key)):
     if not record:
         raise HTTPException(status_code=404, detail="Podcast not found")
     return {"id": record["id"], **record.get("fields", {})}
+
+
+@app.post("/api/podcasts/{podcast_id}/refresh")
+def refresh_podcast_endpoint(
+    podcast_id: str,
+    speaker_id: str = Query(...),
+    persona_id: Optional[str] = Query(None),
+    _: None = Depends(verify_api_key),
+):
+    """Re-enrich, re-score, and regenerate copy for an existing podcast lead.
+
+    Preserves Lead Status. Updates episode count, score, triage, hook, email,
+    contact info. Runs in background — returns immediately.
+    """
+    at = get_airtable()
+
+    if persona_id:
+        persona = at.get_persona_by_id(persona_id)
+        if not persona:
+            raise HTTPException(status_code=404, detail="Persona not found")
+        profile_path = f"config/speaker_profiles/{speaker_id}_{persona_id}.json"
+    else:
+        persona = at.get_persona(speaker_id)
+        if persona:
+            persona_id = persona['id']
+            profile_path = f"config/speaker_profiles/{speaker_id}_{persona_id}.json"
+        else:
+            profile_path = f"config/speaker_profiles/{speaker_id}.json"
+
+    def _run():
+        from src.agent.refresher import refresh_podcast
+        from src.api.profile_utils import build_profile_from_fields
+        import json
+        from pathlib import Path as _Path
+        settings = Settings()
+        try:
+            profile_path_final = _rebuild_profile_from_airtable(speaker_id, profile_path, persona_id or '')
+            p = _Path(profile_path_final)
+            if p.exists():
+                with open(p) as f:
+                    profile = json.load(f)
+            else:
+                speaker = at.get_speaker(speaker_id)
+                p_rec = at.get_persona_by_id(persona_id) if persona_id else at.get_persona(speaker_id)
+                fields = {
+                    **(speaker.get('fields', {}) if speaker else {}),
+                    **(p_rec.get('fields', {}) if p_rec else {}),
+                }
+                profile = build_profile_from_fields(fields)
+            result = refresh_podcast(podcast_id, at, profile, settings)
+            logger.info(f"[REFRESH] Podcast {podcast_id} complete: {result}")
+        except Exception as e:
+            logger.error(f"[REFRESH] Podcast {podcast_id} failed: {e}", exc_info=True)
+
+    threading.Thread(target=_run, daemon=True).start()
+    return {'status': 'refreshing', 'podcast_id': podcast_id, 'speaker_id': speaker_id}
 
 
 @app.put("/api/podcasts/{podcast_id}/status")
