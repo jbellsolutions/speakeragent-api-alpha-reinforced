@@ -9,6 +9,8 @@ import logging
 import random
 
 import anthropic
+import anthropic as _anthropic_module
+from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
 
 logger = logging.getLogger(__name__)
 
@@ -77,13 +79,22 @@ CTA: [one soft-close sentence, 15-25 words — a low-pressure question or offer]
     hook = ''
     cta = ''
 
-    try:
+    @retry(
+        stop=stop_after_attempt(3),
+        wait=wait_exponential(multiplier=1, min=2, max=30),
+        retry=retry_if_exception_type((Exception,)),
+        reraise=True,
+    )
+    def _call_claude_hook():
         client = anthropic.Anthropic(api_key=api_key)
-        response = client.messages.create(
+        return client.messages.create(
             model=model,
             max_tokens=200,
             messages=[{'role': 'user', 'content': prompt}]
         )
+
+    try:
+        response = _call_claude_hook()
         text = response.content[0].text.strip()
 
         # Remove surrounding quotes if present
@@ -209,13 +220,22 @@ SUBJECT: [subject line]
 ---
 [email body]"""
 
-    try:
+    @retry(
+        stop=stop_after_attempt(3),
+        wait=wait_exponential(multiplier=1, min=2, max=30),
+        retry=retry_if_exception_type((Exception,)),
+        reraise=True,
+    )
+    def _call_claude_regen():
         client = anthropic.Anthropic(api_key=api_key)
-        response = client.messages.create(
+        return client.messages.create(
             model=model,
             max_tokens=700,
             messages=[{'role': 'user', 'content': prompt}],
         )
+
+    try:
+        response = _call_claude_regen()
         text = response.content[0].text.strip()
         return _parse_single_shot(text, profile, scraped, lead, best_topic)
     except Exception as e:

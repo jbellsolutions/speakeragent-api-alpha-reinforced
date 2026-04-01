@@ -1,0 +1,12 @@
+{
+  "enabled": true,
+  "auto_learn": true,
+  "insight_confidence_threshold": 0.7,
+  "promote_to_genome_threshold": 0.9,
+  "learning_sources": [
+    "agent_run_log",
+    "escalations",
+    "pipeline_metrics",
+    "error_patterns"
+  ]
+}

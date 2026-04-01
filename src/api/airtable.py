@@ -6,10 +6,38 @@ Handles deduplication, payload cleaning, and field validation.
 
 import logging
 import requests
+import threading
+import time
 from datetime import date
 from typing import List, Optional
 
 logger = logging.getLogger(__name__)
+
+
+def _safe(value: str) -> str:
+    """Escape a string for safe use inside Airtable formula single-quotes.
+
+    Prevents formula injection by escaping single quotes.
+    """
+    if not isinstance(value, str):
+        return str(value)
+    return value.replace("'", "\\'")
+
+
+# Rate limiter: Airtable allows 5 requests/second per base
+_airtable_lock = threading.Lock()
+_last_request_time = 0.0
+_MIN_REQUEST_INTERVAL = 0.22  # ~4.5 req/sec to stay safely under limit
+
+def _rate_limit():
+    """Enforce minimum interval between Airtable API calls."""
+    global _last_request_time
+    with _airtable_lock:
+        now = time.monotonic()
+        elapsed = now - _last_request_time
+        if elapsed < _MIN_REQUEST_INTERVAL:
+            time.sleep(_MIN_REQUEST_INTERVAL - elapsed)
+        _last_request_time = time.monotonic()
 
 
 def clean_payload(fields: dict) -> dict:
@@ -73,6 +101,7 @@ class AirtableAPI:
 
     def health_check(self) -> bool:
         """Verify connection to Airtable by listing records."""
+        _rate_limit()
         try:
             resp = requests.get(
                 f'{self.base_url}/{self.leads_table}',
@@ -89,10 +118,10 @@ class AirtableAPI:
 
     def lead_exists(self, speaker_id: str, conference_name: str) -> bool:
         """Check if a lead already exists (deduplication)."""
-        safe_name = conference_name.replace("'", "\\'")
+        _rate_limit()
         formula = (
-            f"AND({{speaker_id}} = '{speaker_id}', "
-            f"{{Conference Name}} = '{safe_name}')"
+            f"AND({{speaker_id}} = '{_safe(speaker_id)}', "
+            f"{{Conference Name}} = '{_safe(conference_name)}')"
         )
         params = {'filterByFormula': formula, 'pageSize': 1}
         try:
@@ -115,6 +144,7 @@ class AirtableAPI:
         Handles deduplication and payload cleaning.
         Returns the created record or None on failure.
         """
+        _rate_limit()
         speaker_id = lead.get('speaker_id', '')
         conf_name = lead.get('Conference Name', '')
 
@@ -154,17 +184,18 @@ class AirtableAPI:
                   status: str = '', triage: str = '', lead_type: str = '',
                   persona_id: str = '') -> list:
         """Fetch leads with optional filters."""
+        _rate_limit()
         filters = []
         if speaker_id:
-            filters.append(f"{{speaker_id}} = '{speaker_id}'")
+            filters.append(f"{{speaker_id}} = '{_safe(speaker_id)}'")
         if persona_id:
-            filters.append(f"{{persona_id}} = '{persona_id}'")
+            filters.append(f"{{persona_id}} = '{_safe(persona_id)}'")
         if status:
-            filters.append(f"{{Lead Status}} = '{status}'")
+            filters.append(f"{{Lead Status}} = '{_safe(status)}'")
         if triage:
-            filters.append(f"{{Lead Triage}} = '{triage}'")
+            filters.append(f"{{Lead Triage}} = '{_safe(triage)}'")
         if lead_type:
-            filters.append(f"{{Type}} = '{lead_type}'")
+            filters.append(f"{{Type}} = '{_safe(lead_type)}'")
 
         params = {}
         if filters:
@@ -198,6 +229,7 @@ class AirtableAPI:
 
     def get_lead_by_id(self, record_id: str) -> Optional[dict]:
         """Fetch a single lead by Airtable record ID."""
+        _rate_limit()
         try:
             resp = requests.get(
                 f'{self.base_url}/{self.leads_table}/{record_id}',
@@ -212,6 +244,7 @@ class AirtableAPI:
 
     def update_lead(self, record_id: str, fields: dict) -> Optional[dict]:
         """Update a lead record."""
+        _rate_limit()
         payload = {'fields': clean_payload(fields)}
         try:
             resp = requests.patch(
@@ -228,6 +261,7 @@ class AirtableAPI:
 
     def get_stale_leads(self) -> list:
         """Fetch all leads where event_date or cfp_deadline is in the past and not yet archived."""
+        _rate_limit()
         formula = (
             "AND("
             "  OR("
@@ -287,8 +321,9 @@ class AirtableAPI:
 
     def get_speaker(self, speaker_id: str) -> Optional[dict]:
         """Fetch a speaker profile by speaker_id."""
+        _rate_limit()
         params = {
-            'filterByFormula': f"{{speaker_id}} = '{speaker_id}'",
+            'filterByFormula': f"{{speaker_id}} = '{_safe(speaker_id)}'",
             'pageSize': 1
         }
         try:
@@ -307,6 +342,7 @@ class AirtableAPI:
 
     def create_speaker(self, fields: dict) -> Optional[dict]:
         """Create a speaker record in the Speakers table."""
+        _rate_limit()
         payload = {'fields': clean_payload(fields)}
         try:
             resp = requests.post(
@@ -326,9 +362,10 @@ class AirtableAPI:
 
     def get_onboarding_checklist(self, speaker_id: str) -> list:
         """Fetch all checklist rows for a speaker from Onboarding_Checklist."""
+        _rate_limit()
         table = 'Onboarding_Checklist'
         params = {
-            'filterByFormula': f"{{speaker_id}} = '{speaker_id}'",
+            'filterByFormula': f"{{speaker_id}} = '{_safe(speaker_id)}'",
             'sort[0][field]': 'Order',
             'sort[0][direction]': 'asc',
         }
@@ -356,9 +393,10 @@ class AirtableAPI:
 
     def complete_checklist_task(self, speaker_id: str, task: str) -> bool:
         """Set a checklist task to Complete for a speaker."""
+        _rate_limit()
         table = 'Onboarding_Checklist'
         params = {
-            'filterByFormula': f"AND({{speaker_id}} = '{speaker_id}', {{Task}} = '{task}')",
+            'filterByFormula': f"AND({{speaker_id}} = '{_safe(speaker_id)}', {{Task}} = '{_safe(task)}')",
             'pageSize': 1,
         }
         try:
@@ -391,6 +429,7 @@ class AirtableAPI:
 
     def create_onboarding_checklist(self, speaker_id: str) -> bool:
         """Insert onboarding checklist rows for a newly registered speaker."""
+        _rate_limit()
         tasks = [
             'Update Persona',
             'Run Scout',
@@ -420,8 +459,9 @@ class AirtableAPI:
 
     def get_speaker_by_email(self, email: str) -> Optional[dict]:
         """Fetch a speaker record by email address."""
+        _rate_limit()
         params = {
-            'filterByFormula': f"{{email}} = '{email}'",
+            'filterByFormula': f"{{email}} = '{_safe(email)}'",
             'pageSize': 1
         }
         try:
@@ -440,7 +480,8 @@ class AirtableAPI:
 
     def list_speakers_by_email(self, email: str) -> list:
         """Return all speaker records for a given email address."""
-        params = {'filterByFormula': f"{{email}} = '{email}'"}
+        _rate_limit()
+        params = {'filterByFormula': f"{{email}} = '{_safe(email)}'"}
         try:
             resp = requests.get(
                 f'{self.base_url}/{self.speakers_table}',
@@ -456,6 +497,7 @@ class AirtableAPI:
 
     def list_speakers_by_formula(self, formula: str) -> list:
         """Return speaker records matching an arbitrary Airtable formula."""
+        _rate_limit()
         params = {'filterByFormula': formula}
         try:
             resp = requests.get(
@@ -476,6 +518,7 @@ class AirtableAPI:
 
     def list_active_speakers(self) -> List[dict]:
         """Get all speakers with status='active'."""
+        _rate_limit()
         params = {
             'filterByFormula': "{status} = 'active'",
         }
@@ -504,6 +547,7 @@ class AirtableAPI:
 
     def update_speaker(self, record_id: str, fields: dict) -> Optional[dict]:
         """Update a speaker record."""
+        _rate_limit()
         payload = {'fields': clean_payload(fields)}
         try:
             resp = requests.patch(
@@ -523,6 +567,7 @@ class AirtableAPI:
 
     def delete_speaker(self, record_id: str) -> bool:
         """Delete a speaker record by Airtable record ID."""
+        _rate_limit()
         try:
             resp = requests.delete(
                 f'{self.base_url}/{self.speakers_table}/{record_id}',
@@ -537,6 +582,7 @@ class AirtableAPI:
 
     def delete_lead(self, record_id: str) -> bool:
         """Delete a lead (conference) record by Airtable record ID."""
+        _rate_limit()
         try:
             resp = requests.delete(
                 f'{self.base_url}/{self.leads_table}/{record_id}',
@@ -551,6 +597,7 @@ class AirtableAPI:
 
     def delete_podcast(self, record_id: str) -> bool:
         """Delete a podcast record by Airtable record ID."""
+        _rate_limit()
         try:
             resp = requests.delete(
                 f'{self.base_url}/{self.podcasts_table}/{record_id}',
@@ -565,8 +612,9 @@ class AirtableAPI:
 
     def delete_checklist_items(self, speaker_id: str) -> int:
         """Delete all onboarding checklist rows for a speaker. Returns count deleted."""
+        _rate_limit()
         table = 'Onboarding_Checklist'
-        params = {'filterByFormula': f"{{speaker_id}} = '{speaker_id}'"}
+        params = {'filterByFormula': f"{{speaker_id}} = '{_safe(speaker_id)}'"}
         deleted = 0
         try:
             resp = requests.get(
@@ -594,7 +642,8 @@ class AirtableAPI:
 
     def list_personas(self, speaker_id: str) -> List[dict]:
         """Fetch ALL persona records for a speaker_id."""
-        params = {'filterByFormula': f"{{speaker_id}} = '{speaker_id}'"}
+        _rate_limit()
+        params = {'filterByFormula': f"{{speaker_id}} = '{_safe(speaker_id)}'"}
         all_records = []
         offset = None
         while True:
@@ -620,6 +669,7 @@ class AirtableAPI:
 
     def get_persona_by_id(self, persona_id: str) -> Optional[dict]:
         """Fetch a single persona record by Airtable record ID."""
+        _rate_limit()
         try:
             resp = requests.get(
                 f'{self.base_url}/{self.persona_table}/{persona_id}',
@@ -634,8 +684,9 @@ class AirtableAPI:
 
     def get_persona(self, speaker_id: str) -> Optional[dict]:
         """Fetch a persona record by speaker_id."""
+        _rate_limit()
         params = {
-            'filterByFormula': f"{{speaker_id}} = '{speaker_id}'",
+            'filterByFormula': f"{{speaker_id}} = '{_safe(speaker_id)}'",
             'pageSize': 1,
         }
         try:
@@ -654,6 +705,7 @@ class AirtableAPI:
 
     def create_persona(self, fields: dict) -> Optional[dict]:
         """Create a persona record in Speaker_Persona table."""
+        _rate_limit()
         payload = {'fields': clean_payload(fields)}
         logger.info(f"Creating persona with fields: {payload['fields']}")
         try:
@@ -674,6 +726,7 @@ class AirtableAPI:
 
     def update_persona(self, record_id: str, fields: dict) -> Optional[dict]:
         """Update a persona record."""
+        _rate_limit()
         payload = {'fields': clean_payload(fields)}
         try:
             resp = requests.patch(
@@ -693,6 +746,7 @@ class AirtableAPI:
 
     def delete_persona(self, record_id: str) -> bool:
         """Delete a persona record."""
+        _rate_limit()
         try:
             resp = requests.delete(
                 f'{self.base_url}/{self.persona_table}/{record_id}',
@@ -707,6 +761,7 @@ class AirtableAPI:
 
     def list_active_personas(self) -> List[dict]:
         """Get all personas with status='active'."""
+        _rate_limit()
         params = {'filterByFormula': "{status} = 'active'"}
         all_records = []
         offset = None
@@ -733,6 +788,7 @@ class AirtableAPI:
 
     def get_attachment_field_id(self, table_name: str, field_name: str) -> Optional[str]:
         """Return the Airtable field ID for an attachment field by table/field name."""
+        _rate_limit()
         try:
             resp = requests.get(
                 f'https://api.airtable.com/v0/meta/bases/{self.base_id}/tables',
@@ -759,8 +815,8 @@ class AirtableAPI:
         return None
 
     def upload_attachment(self, record_id: str, field_name_or_id: str,
-                          filename: str, content_b64: str,
-                          mime_type: str = 'application/octet-stream') -> bool:
+                         filename: str, content_b64: str,
+                         mime_type: str = 'application/octet-stream') -> bool:
         """Upload an attachment to an Airtable record via the Content API.
 
         Endpoint: POST https://content.airtable.com/v0/{baseId}/{recordId}/{fieldIdOrName}/uploadAttachment
@@ -768,6 +824,7 @@ class AirtableAPI:
         """
         url = f'https://content.airtable.com/v0/{self.base_id}/{record_id}/{field_name_or_id}/uploadAttachment'
         logger.info(f"[ATTACH] Uploading '{filename}' ({mime_type}) to {url}")
+        _rate_limit()
         try:
             resp = requests.post(
                 url,
@@ -794,8 +851,8 @@ class AirtableAPI:
 
     def contact_exists(self, speaker_id: str, email: str) -> bool:
         """Check if a contact with this email already exists for the speaker."""
-        safe_email = email.replace("'", "\\'")
-        formula = f"AND({{speaker_id}} = '{speaker_id}', {{email}} = '{safe_email}')"
+        formula = f"AND({{speaker_id}} = '{_safe(speaker_id)}', {{email}} = '{_safe(email)}')"
+        _rate_limit()
         try:
             resp = requests.get(
                 f'{self.base_url}/{self.contacts_table}',
@@ -811,6 +868,7 @@ class AirtableAPI:
 
     def create_contact(self, fields: dict) -> Optional[dict]:
         """Create a contact record in the Contacts table."""
+        _rate_limit()
         payload = {'fields': clean_payload(fields)}
         try:
             resp = requests.post(
@@ -832,7 +890,8 @@ class AirtableAPI:
 
     def get_contacts(self, speaker_id: str) -> List[dict]:
         """Fetch all contact records for a speaker."""
-        params = {'filterByFormula': f"{{speaker_id}} = '{speaker_id}'"}
+        _rate_limit()
+        params = {'filterByFormula': f"{{speaker_id}} = '{_safe(speaker_id)}'"}
         all_records = []
         offset = None
         while True:
@@ -858,6 +917,7 @@ class AirtableAPI:
 
     def get_contact_by_id(self, contact_id: str) -> Optional[dict]:
         """Fetch a single contact by Airtable record ID."""
+        _rate_limit()
         try:
             resp = requests.get(
                 f'{self.base_url}/{self.contacts_table}/{contact_id}',
@@ -872,6 +932,7 @@ class AirtableAPI:
 
     def update_contact(self, contact_id: str, fields: dict) -> Optional[dict]:
         """Update a contact record."""
+        _rate_limit()
         payload = {'fields': clean_payload(fields)}
         try:
             resp = requests.patch(

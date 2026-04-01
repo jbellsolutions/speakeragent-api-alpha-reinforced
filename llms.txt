@@ -1,0 +1,25 @@
+# SpeakerAgent.AI API -- LLM Context File
+
+## What This Project Does
+AI-powered lead discovery for professional speakers. Finds conferences and podcasts,
+scores them for relevance, generates personalized pitches, and manages the pipeline.
+
+## Tech Stack
+Python 3.11, FastAPI, Anthropic Claude API, Airtable (REST API), Stripe, Railway.
+
+## Key Entry Points
+- API server: src/api/dashboard_api.py
+- Scout agent: src/agent/scout.py
+- Scoring: src/agent/scoring.py
+- Verification: src/agent/verifier.py
+
+## Important Patterns
+- Airtable formulas: ALWAYS use _safe() from airtable.py for value escaping
+- External API calls: ALWAYS use @retry decorator from tenacity
+- Airtable requests: ALWAYS call _rate_limit() first
+- Scout dedup: ALWAYS use _dedup_lock threading lock
+
+## Configuration
+- Environment: .env (copy from .env.example)
+- Settings: config/settings.py
+- Deployment: railway.toml + Procfile

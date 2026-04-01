@@ -1,0 +1,57 @@
+{
+  "version": "1.0",
+  "patterns": [
+    {
+      "id": "formula-injection-fix",
+      "trigger": "Airtable formula with unescaped user input",
+      "fix": "Wrap value with _safe() helper from airtable.py",
+      "confidence": 1.0,
+      "times_seen": 8,
+      "times_fixed": 8,
+      "source": "alpha-audit-2026-04-01"
+    },
+    {
+      "id": "verifier-fail-open",
+      "trigger": "Exception handler returns Approved status",
+      "fix": "Change to Flagged status with verification_error flag",
+      "confidence": 1.0,
+      "times_seen": 2,
+      "times_fixed": 2,
+      "source": "alpha-audit-2026-04-01"
+    },
+    {
+      "id": "missing-retry-decorator",
+      "trigger": "Claude API call without @retry decorator",
+      "fix": "Add tenacity @retry with exponential backoff",
+      "confidence": 0.95,
+      "times_seen": 6,
+      "times_fixed": 6,
+      "source": "alpha-audit-2026-04-01"
+    },
+    {
+      "id": "airtable-rate-limit",
+      "trigger": "Airtable HTTP call without _rate_limit()",
+      "fix": "Add _rate_limit() as first line in method",
+      "confidence": 0.95,
+      "times_seen": 18,
+      "times_fixed": 18,
+      "source": "alpha-audit-2026-04-01"
+    },
+    {
+      "id": "concurrent-dedup-race",
+      "trigger": "lead_exists check and push_lead not in same lock",
+      "fix": "Wrap dedup check + push in _dedup_lock context manager",
+      "confidence": 0.9,
+      "times_seen": 1,
+      "times_fixed": 1,
+      "source": "alpha-audit-2026-04-01"
+    }
+  ],
+  "metadata": {
+    "created_at": "2026-04-01T09:00:00Z",
+    "source": "agi-1-audit",
+    "last_updated": "2026-04-01T09:00:00Z",
+    "total_patterns": 5,
+    "total_applications": 35
+  }
+}

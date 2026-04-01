@@ -278,8 +278,8 @@ Return ONLY valid JSON:
         }
 
     except json.JSONDecodeError as e:
-        _log(f"[VERIFIER] JSON parse error, defaulting to Approved: {e}")
-        return {"status": "Approved", "notes": "Verification parse error — approved by default", "flags": []}
+        _log(f"[VERIFIER] JSON parse error, flagging for review: {e}")
+        return {"status": "Flagged", "notes": "Verification parse error — flagged for manual review", "flags": ["verification_error"]}
     except Exception as e:
-        _log(f"[VERIFIER] Error, defaulting to Approved: {e}")
-        return {"status": "Approved", "notes": f"Verification error — approved by default", "flags": []}
+        _log(f"[VERIFIER] Error, flagging for review: {e}")
+        return {"status": "Flagged", "notes": f"Verification error — flagged for manual review: {e}", "flags": ["verification_error"]}

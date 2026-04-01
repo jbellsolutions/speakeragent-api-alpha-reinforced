@@ -1,0 +1,21 @@
+---
+description: SpeakerAgent API development rules
+globs: ["src/**/*.py", "tests/**/*.py", "config/**/*.py"]
+---
+
+# SpeakerAgent API Rules
+
+## Security
+- Always use `_safe()` from `src/api/airtable.py` when interpolating values into Airtable formulas
+- Never hardcode API keys — use environment variables via `config/settings.py`
+- Never return raw exception details to API clients
+
+## Reliability
+- All Claude API calls must have `@retry` decorator from tenacity
+- All Airtable HTTP calls must call `_rate_limit()` first
+- Scout dedup checks must use `_dedup_lock` threading lock
+
+## Code Quality
+- Run `ruff check src/` before committing
+- Run `pytest tests/` to verify no regressions
+- Follow existing patterns in the codebase

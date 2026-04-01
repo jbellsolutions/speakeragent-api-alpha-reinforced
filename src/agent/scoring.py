@@ -9,6 +9,8 @@ import logging
 from typing import Optional
 
 import anthropic
+import anthropic as _anthropic_module
+from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
 
 logger = logging.getLogger(__name__)
 
@@ -126,13 +128,22 @@ Return ONLY valid JSON (no markdown, no explanation):
   "org_type_label": "<label>"
 }}"""
 
-    try:
+    @retry(
+        stop=stop_after_attempt(3),
+        wait=wait_exponential(multiplier=1, min=2, max=30),
+        retry=retry_if_exception_type((Exception,)),
+        reraise=True,
+    )
+    def _call_claude():
         client = anthropic.Anthropic(api_key=api_key)
-        response = client.messages.create(
+        return client.messages.create(
             model=model,
             max_tokens=300,
             messages=[{'role': 'user', 'content': prompt}]
         )
+
+    try:
+        response = _call_claude()
         raw = response.content[0].text.strip()
 
         # Parse JSON — handle potential markdown wrapping
@@ -234,13 +245,22 @@ Return ONLY valid JSON (no markdown, no explanation):
   "best_topic_confidence": <0.0-1.0>
 }}"""
 
-    try:
+    @retry(
+        stop=stop_after_attempt(3),
+        wait=wait_exponential(multiplier=1, min=2, max=30),
+        retry=retry_if_exception_type((Exception,)),
+        reraise=True,
+    )
+    def _call_claude_podcast():
         client = anthropic.Anthropic(api_key=api_key)
-        response = client.messages.create(
+        return client.messages.create(
             model=model,
             max_tokens=200,
             messages=[{'role': 'user', 'content': prompt}]
         )
+
+    try:
+        response = _call_claude_podcast()
         raw = response.content[0].text.strip()
         if raw.startswith('```'):
             raw = raw.split('\n', 1)[1]

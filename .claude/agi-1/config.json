@@ -1,0 +1,21 @@
+{
+  "version": "1.0",
+  "repo_id": "speakeragent-api",
+  "division_type": "sales",
+  "autoresearch": {
+    "max_iterations": 6,
+    "assertion_mode": "binary",
+    "revert_on_regression": true,
+    "target_scores": {
+      "gstack": 80,
+      "ai_readiness": 80,
+      "self_healing_learning": 35
+    }
+  },
+  "genome": {
+    "pull_on_audit": true,
+    "push_on_improve": true,
+    "genome_path": "~/.claude/agi-1-genome/",
+    "confidence_threshold_for_push": 0.85
+  }
+}

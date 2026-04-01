@@ -24,6 +24,8 @@ from src.api.airtable import AirtableAPI
 
 logger = logging.getLogger(__name__)
 
+_dedup_lock = threading.Lock()
+
 
 def _log(msg: str):
     """Log via the logging module for consistent visibility."""
@@ -172,10 +174,11 @@ def run_scout(
             conf_name = url.split('/')[2]
         _log(f"[SCOUT] [{idx}] Title: {conf_name}")
 
-        if not dry_run and _at.lead_exists(speaker_id, conf_name):
-            result['skipped_duplicate'] = 1
-            _log(f"[SCOUT] [{idx}] SKIP: Duplicate")
-            return result
+        with _dedup_lock:
+            if not dry_run and _at.lead_exists(speaker_id, conf_name):
+                result['skipped_duplicate'] = 1
+                _log(f"[SCOUT] [{idx}] SKIP: Duplicate")
+                return result
 
         score_result = score_lead_with_claude(
             scraped=scraped,

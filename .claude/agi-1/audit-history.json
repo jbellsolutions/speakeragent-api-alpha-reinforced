@@ -1,0 +1,22 @@
+{
+  "version": "1.0",
+  "audits": [
+    {
+      "audit_id": "baseline",
+      "timestamp": "2026-04-01T09:00:00Z",
+      "scores": {
+        "gstack": 30,
+        "ai_readiness": 9,
+        "self_healing_learning": 0,
+        "combined": 39
+      }
+    }
+  ],
+  "metadata": {
+    "created_at": "2026-04-01T09:00:00Z",
+    "total_audits": 1,
+    "best_gstack_score": 30,
+    "best_ai_readiness_score": 9,
+    "best_combined_score": 39
+  }
+}

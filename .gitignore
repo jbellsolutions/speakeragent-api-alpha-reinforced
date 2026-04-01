@@ -9,5 +9,4 @@ dist/
 build/
 .DS_Store
 settings
-.claude/
 .claude/settings.local.json

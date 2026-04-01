@@ -1,0 +1,20 @@
+[project]
+name = "speakeragent-api"
+version = "0.1.0"
+description = "AI-powered lead discovery platform for professional speakers"
+requires-python = ">=3.11"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+src = ["src"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "N", "UP", "S", "B"]
+ignore = ["S101", "S603", "S607"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+python_functions = ["test_*"]
+addopts = "--junitxml=reports/junit.xml -v"

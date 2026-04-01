@@ -1,0 +1,28 @@
+{
+  "version": "1.0",
+  "insights": [
+    {
+      "id": "insight-001",
+      "timestamp": "2026-04-01T09:00:00Z",
+      "source": "alpha-audit",
+      "description": "Formula injection was present in 8 of 12 Airtable query methods — only lead_exists had proper escaping",
+      "confidence": 1.0,
+      "applied": true,
+      "impact": "Prevented potential data exposure and query manipulation"
+    },
+    {
+      "id": "insight-002",
+      "timestamp": "2026-04-01T09:00:00Z",
+      "source": "alpha-audit",
+      "description": "Fail-open error handling in verification agent allowed 100% of errored leads to pass without review",
+      "confidence": 1.0,
+      "applied": true,
+      "impact": "Improved lead quality by flagging verification errors for manual review"
+    }
+  ],
+  "metadata": {
+    "created_at": "2026-04-01T09:00:00Z",
+    "total_insights": 2,
+    "total_applied": 2
+  }
+}

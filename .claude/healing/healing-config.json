@@ -1,0 +1,13 @@
+{
+  "enabled": true,
+  "auto_heal": false,
+  "confidence_threshold": 0.8,
+  "max_auto_fixes_per_session": 5,
+  "require_human_approval_for": [
+    "schema_changes",
+    "agent_boundary_changes",
+    "orchestrator_routing_changes",
+    "deployment_config_changes"
+  ],
+  "pattern_sources": ["local", "genome"]
+}

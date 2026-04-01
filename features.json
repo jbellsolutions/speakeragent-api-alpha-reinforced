@@ -1,0 +1,32 @@
+{
+  "name": "speakeragent-api",
+  "version": "0.8.0-alpha",
+  "capabilities": {
+    "conference_scout": true,
+    "podcast_scout": true,
+    "ai_scoring": true,
+    "ai_verification": true,
+    "hook_generation": true,
+    "outreach_email": true,
+    "stripe_billing": true,
+    "admin_dashboard": true,
+    "contact_enrichment": true,
+    "speaker_directory": true
+  },
+  "external_services": [
+    "anthropic_claude",
+    "airtable",
+    "stripe",
+    "serpapi",
+    "tavily",
+    "serper",
+    "sendgrid",
+    "podcastindex",
+    "apify"
+  ],
+  "deployment": {
+    "platform": "railway",
+    "python_version": "3.11.7",
+    "framework": "fastapi"
+  }
+}
